@@ -16,7 +16,8 @@ public sealed class McpServer : IDisposable
 {
     public const string ProtocolVersion = "2024-11-05";
     public const string ServerName = "wai-mcp";
-    public const string ServerVersion = "1.0.5";
+    /// <summary>The app's version, set in Directory.Build.props.</summary>
+    public static readonly string ServerVersion = typeof(McpServer).Assembly.GetName().Version!.ToString(3);
 
     private readonly TextReader _input;
     private readonly TextWriter _output;

@@ -109,17 +109,10 @@ public sealed class StartupSettingsTests
             // Assert: Getter reflects that Windows Explorer won't run it
             Assert.False(settings.StartWithWindows);
 
-            // Act: SyncStartupApproved heals the flag
-            Settings.SyncStartupApproved();
-
-            // Assert: after sync, byte 0 is 0x02 and getter returns true
+            // Assert: what was turned off in Task Manager stays off when the app loads its settings
+            Settings.Load();
             using (var approved = Registry.CurrentUser.OpenSubKey(ApprovedKey, false))
-            {
-                var bytes = approved?.GetValue(AppConstants.AppName) as byte[];
-                Assert.NotNull(bytes);
-                Assert.Equal(0x02, bytes[0]);
-            }
-            Assert.True(settings.StartWithWindows);
+                Assert.Equal(0x03, Assert.IsType<byte[]>(approved?.GetValue(AppConstants.AppName))[0]);
         }
         finally
         {

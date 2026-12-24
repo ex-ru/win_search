@@ -77,6 +77,26 @@ public sealed class FailureRecoveryTests : IDisposable
     }
 
     [Fact]
+    public void AnEmptyFolderListNeverEmptiesTheIndex()
+    {
+        File.WriteAllText(Path.Combine(_root, "note.txt"), "enough words to be indexed as one passage");
+        using var store = new IndexStore(Path.Combine(_root, "db"));
+        Index(store, _root, () => new ZeroEmbedder());
+
+        Assert.Equal(0, store.GetOrphanedStats([]).Files);
+        Assert.Equal(0, store.Prune([]));
+        Assert.Equal(0, store.PurgeOrphaned([]));
+        store.ClearVectors([]);
+        Assert.All(store.FilesUnder([_root]), f => Assert.Equal("done", f.State));
+        Assert.True(store.GetFolderStats(_root).Vectors > 0);
+
+        // Null still means the whole index.
+        store.ClearVectors(null);
+        Assert.Equal(0, store.GetFolderStats(_root).Vectors);
+        Assert.NotEqual(0, store.PurgeOrphaned([Path.Combine(_root, "elsewhere")]));
+    }
+
+    [Fact]
     public void DatabaseErrorsBehindEmptyStatisticsAreLoggedOnce()
     {
         var log = new List<string>();

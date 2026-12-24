@@ -49,6 +49,7 @@ public sealed class McpServerTests : IDisposable
         var result = root.GetProperty("result");
         Assert.Equal(McpServer.ProtocolVersion, result.GetProperty("protocolVersion").GetString());
         Assert.Equal(McpServer.ServerName, result.GetProperty("serverInfo").GetProperty("name").GetString());
+        Assert.Equal(WAI.App.AppConstants.Version, result.GetProperty("serverInfo").GetProperty("version").GetString());
         Assert.True(result.GetProperty("capabilities").TryGetProperty("tools", out _));
     }
 

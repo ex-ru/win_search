@@ -135,6 +135,12 @@ public partial class SettingsWindow : Window
 
     private async void OnClearAllVectors(object sender, RoutedEventArgs e)
     {
+        if (_settings.Folders.Count == 0)
+        {
+            Notify(Loc.IsRu ? "Сначала выберите папки для поиска и примените настройки." : "Choose folders to search and apply the settings first.",
+                MessageBoxImage.Information);
+            return;
+        }
         var result = MessageBox.Show(this,
             Loc.IsRu
                 ? "Вы действительно хотите очистить весь векторный индекс для ВСЕХ папок?\n\nВсе вычисленные семантические эмбеддинги будут удалены, а файлы помечены для повторной индексации.\nПроцесс может занять некоторое время в фоновом режиме."

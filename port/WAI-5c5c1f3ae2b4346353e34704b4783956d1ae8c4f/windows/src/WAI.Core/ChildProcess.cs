@@ -6,8 +6,9 @@ namespace WAI.Core;
 public static class ChildProcess
 {
     /// <summary>Reads both output streams while waiting, so a chatty process can't block on
-    /// a full pipe. Null when it didn't start or didn't finish in time; it is stopped then.</summary>
-    public static (int Exit, string Output)? Run(ProcessStartInfo start, TimeSpan timeout)
+    /// a full pipe. Null when it didn't start or didn't finish in time; it is stopped then.
+    /// <paramref name="started"/> sees the running process first.</summary>
+    public static (int Exit, string Output)? Run(ProcessStartInfo start, TimeSpan timeout, Action<Process>? started = null)
     {
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
@@ -15,6 +16,7 @@ public static class ChildProcess
         start.RedirectStandardError = true;
         using var process = Process.Start(start);
         if (process is null) return null;
+        started?.Invoke(process);
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
         var deadline = Stopwatch.StartNew();

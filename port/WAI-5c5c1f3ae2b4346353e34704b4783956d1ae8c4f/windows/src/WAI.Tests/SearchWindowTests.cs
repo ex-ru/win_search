@@ -247,6 +247,52 @@ public sealed class SearchWindowTests
 
             Assert.Equal(surface, Get<Border>(window, "Root").Background.ToString());
             Assert.Equal(queryText, Get<WpfTextBox>(window, "Query").Foreground.ToString());
+            var clear = Get<WpfButton>(window, "ClearButton");
+            Assert.Equal(window.FindResource("ClearButtonBackgroundBrush").ToString(), clear.Background.ToString());
+            Assert.Equal(window.FindResource("ClearButtonForegroundBrush").ToString(), clear.Foreground.ToString());
+        });
+    }
+
+    [Fact]
+    public void Theme_change_keeps_percentages_and_the_selected_result()
+    {
+        using var fixture = new SearchFixture();
+        for (int i = 0; i < 4; i++)
+            fixture.AddFile($"note-{i}.txt", FileKind.Doc, string.Join(" ", Enumerable.Repeat("filler", i * 40)) + " " + SearchTerm);
+        // The best name match scores above 1, so percentages are relative to it.
+        fixture.AddFile(SearchTerm + ".txt", FileKind.Doc, SearchTerm);
+        using var ui = new WindowDispatcher(fixture.Engine);
+        ui.Invoke(window =>
+        {
+            ((Settings)GetField(window, "_settings")).Theme = "dark";
+            window.ApplyWidgetAppearance();
+            Get<WpfTextBox>(window, "Query").Text = SearchTerm;
+        });
+        Assert.True(SpinWait.SpinUntil(() => ui.Invoke(window =>
+            Get<WpfListBox>(window, "Results").Items.Count == 6
+            && !(bool)GetField(window, "_searchPumpRunning")), TimeSpan.FromSeconds(10)), "Results did not populate.");
+
+        ui.Invoke(window =>
+        {
+            var results = Get<WpfListBox>(window, "Results");
+            var gallery = Get<WpfListBox>(window, "GalleryResults");
+            ResultItemViewModel[] Items(WpfListBox list) => list.Items.Cast<ResultItemViewModel>().ToArray();
+            var before = Items(results);
+            Assert.True(before[0].Hit.Score > 1.0);
+            results.SelectedIndex = 2;
+
+            window.ApplyWidgetAppearance();
+            Assert.Same(before[0], results.Items[0]);
+            Assert.Equal(2, results.SelectedIndex);
+
+            ((Settings)GetField(window, "_settings")).Theme = "light";
+            window.ApplyWidgetAppearance();
+            Assert.Equal(before.Select(x => x.RelevancePercent), Items(results).Select(x => x.RelevancePercent));
+            Assert.NotEqual(before[0].RelevanceBackground.ToString(), Items(results)[0].RelevanceBackground.ToString());
+            Assert.Equal(Items(results), Items(gallery));
+            Assert.Equal(2, results.SelectedIndex);
+            Assert.Equal(2, gallery.SelectedIndex);
+            Assert.Equal(Visibility.Visible, Get<FrameworkElement>(window, "PreviewBox").Visibility);
         });
     }
 

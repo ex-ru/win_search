@@ -206,7 +206,8 @@ public sealed class Settings
     private static string StartupApprovedRegistryKey => RegistryPrefix + @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     // "Start with Windows": one value under HKCU ...\Run (this user only,
-    // no admin), synchronized with StartupApproved\Run so Windows 10/11 does not block it.
+    // no admin). Task Manager keeps its own switch in StartupApproved\Run: off there means
+    // off here, and only the user's own choice in the settings turns it on again.
     // The registry is the only copy: read from the settings file, a stale
     // value would silently rewrite the entry on every load.
     [JsonIgnore]
@@ -293,39 +294,5 @@ public sealed class Settings
             }
             catch { }
         }
-    }
-
-    /// <summary>
-    /// Synchronizes StartupApproved registry state when autostart is configured,
-    /// healing any stale disabled flags (e.g. byte 0 == 3) that prevent Windows from running WAI on boot.
-    /// </summary>
-    public static void SyncStartupApproved()
-    {
-        try
-        {
-            using var run = Registry.CurrentUser.OpenSubKey(RunRegistryKey, false);
-            bool hasEntry = run?.GetValue(AppConstants.AppName) is not null || run?.GetValue("DigUp") is not null;
-            if (!hasEntry) return;
-
-            using var approved = Registry.CurrentUser.CreateSubKey(StartupApprovedRegistryKey);
-            if (approved is null) return;
-
-            if (approved.GetValue(AppConstants.AppName) is byte[] b && b.Length >= 1)
-            {
-                if ((b[0] & 1) != 0)
-                {
-                    b[0] = 0x02;
-                    approved.SetValue(AppConstants.AppName, b, RegistryValueKind.Binary);
-                }
-            }
-            else if (approved.GetValue(AppConstants.AppName) is null)
-            {
-                byte[] enabled = new byte[12];
-                enabled[0] = 0x02;
-                approved.SetValue(AppConstants.AppName, enabled, RegistryValueKind.Binary);
-            }
-            try { approved.DeleteValue("DigUp", false); } catch { }
-        }
-        catch { }
     }
 }

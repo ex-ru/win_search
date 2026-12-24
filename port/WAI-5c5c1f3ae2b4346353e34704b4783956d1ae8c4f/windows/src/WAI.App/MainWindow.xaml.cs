@@ -69,6 +69,7 @@ public partial class MainWindow : Window
     private List<ResultItemViewModel> _allHits = [];
     private List<ResultItemViewModel> _currentItems = [];
     private string _activeFilter = "all";
+    private bool _isDark = true; // MainWindow.xaml starts with Themes/Dark.xaml
     private bool _big;
     private int _searchGen; // only the newest background search may touch the list
     private PreviewWindow? _preview;
@@ -256,17 +257,20 @@ public partial class MainWindow : Window
             };
 
             // Colors set by hand (the pin's highlight) give way to the theme again.
-            foreach (var button in new[] { BtnPin, BtnMin, BtnClose, ClearButton })
+            foreach (var button in new[] { BtnPin, BtnMin, BtnClose })
             {
                 button.ClearValue(BackgroundProperty);
                 button.ClearValue(ForegroundProperty);
             }
 
+            // The theme is applied every time the window is shown; the results carry their
+            // own colors and need rebuilding only when it really changed.
+            if (_isDark == isDark) return;
+            _isDark = isDark;
             if (_allHits.Count > 0)
             {
-                _allHits = _allHits.Select(x => CreateItem(x.Hit)).ToList();
-                _currentItems = _allHits.ToList();
-                Results.ItemsSource = _currentItems;
+                _allHits = CreateItems(_allHits.Select(x => x.Hit).ToList());
+                ApplyCurrentFilter(Results.SelectedIndex);
             }
         }
         catch (Exception ex) { ErrorLog.Write("theme: " + ex); }
@@ -429,14 +433,15 @@ public partial class MainWindow : Window
         OpenSelected();
     }
 
-    private void ApplyCurrentFilter()
+    private void ApplyCurrentFilter(int selected = 0)
     {
         // The engine already filtered candidates before ranking and limiting.
         _currentItems = _allHits.ToList();
         Results.ItemsSource = _currentItems;
         if (GalleryResults != null) GalleryResults.ItemsSource = _currentItems;
-        Results.SelectedIndex = _currentItems.Count > 0 ? 0 : -1;
-        if (GalleryResults != null) GalleryResults.SelectedIndex = _currentItems.Count > 0 ? 0 : -1;
+        if (_currentItems.Count == 0) selected = -1;
+        Results.SelectedIndex = selected;
+        if (GalleryResults != null) GalleryResults.SelectedIndex = selected;
         ShowPreview();
         FollowPreview();
         if (_isGalleryMode)
@@ -526,8 +531,7 @@ public partial class MainWindow : Window
                     if (_closed || request.Generation != _searchGen || cancellation.IsCancellationRequested) continue;
                     if (lexical.Count > 0)
                     {
-                        double maxLex = lexical[0].Score > 1.0 ? lexical[0].Score : 1.0;
-                        _allHits = lexical.Select(h => CreateItem(h, maxLex)).ToList();
+                        _allHits = CreateItems(lexical);
                         ApplyCurrentFilter();
                         Status.Text = Loc.SearchResults(_allHits.Count, SearchLimit) + " · " + Loc.Searching;
                     }
@@ -536,8 +540,7 @@ public partial class MainWindow : Window
                         request.Kinds, cancellation.Token), cancellation.Token);
                     if (_closed || request.Generation != _searchGen || cancellation.IsCancellationRequested) continue;
                     SemanticPill.Visibility = Visibility.Collapsed;
-                    double maxScore = hits.Count > 0 && hits[0].Score > 1.0 ? hits[0].Score : 1.0;
-                    _allHits = hits.Select(h => CreateItem(h, maxScore)).ToList();
+                    _allHits = CreateItems(hits);
                     UpdateFilterCounts();
                     ApplyCurrentFilter();
                     Status.Text = Loc.SearchResults(_allHits.Count, SearchLimit)
@@ -561,7 +564,14 @@ public partial class MainWindow : Window
         finally { _searchPumpRunning = false; }
     }
 
-    private ResultItemViewModel CreateItem(Engine.Hit h, double maxScore = 1.0)
+    /// <summary>Percentages are relative to the best hit, which comes first.</summary>
+    private List<ResultItemViewModel> CreateItems(IReadOnlyList<Engine.Hit> hits)
+    {
+        double maxScore = hits.Count > 0 && hits[0].Score > 1.0 ? hits[0].Score : 1.0;
+        return hits.Select(h => CreateItem(h, maxScore)).ToList();
+    }
+
+    private ResultItemViewModel CreateItem(Engine.Hit h, double maxScore)
     {
         var badge = FileBadge.For(h.Kind, Path.GetExtension(h.Path).ToLowerInvariant());
 
@@ -572,10 +582,9 @@ public partial class MainWindow : Window
             ? $"Точность совпадения: {scorePct}% (score: {h.Score:F3})"
             : $"Match relevance: {scorePct}% (score: {h.Score:F3})";
 
-        bool isDark = ThemeManager.IsDark(_settings.Theme);
         string relBgHex;
         string relFgHex;
-        if (isDark)
+        if (_isDark)
         {
             relBgHex = scorePct >= 75 ? "#1B3D2F" : (scorePct >= 50 ? "#1C3B4E" : "#2D3748");
             relFgHex = scorePct >= 75 ? "#4ADE80" : (scorePct >= 50 ? "#67E8F9" : "#94A3B8");

@@ -309,10 +309,12 @@ public sealed class IndexStore : IDisposable, IIndexerStore
 
     /// <summary>
     /// Computes indexed files, segments, and embedding vector disk sizes for files whose path
-    /// is NOT inside any of the currently active roots.
+    /// is NOT inside any of the currently active roots. Without active roots there is nothing
+    /// to compare with, so no file counts as removed.
     /// </summary>
     public FolderVectorStats GetOrphanedStats(IReadOnlyList<string> activeRoots)
     {
+        if (activeRoots.Count == 0) return new FolderVectorStats("Неактивные / удаленные папки", 0, 0, 0, 0);
         var prefixes = new List<string>();
         foreach (var root in activeRoots)
         {
@@ -367,12 +369,12 @@ public sealed class IndexStore : IDisposable, IIndexerStore
 
     /// <summary>
     /// Deletes all files and vectors whose path is NOT under any of activeRoots,
-    /// returning the number of files purged.
+    /// returning the number of files purged. An empty list purges nothing.
     /// </summary>
     public int PurgeOrphaned(IReadOnlyList<string> activeRoots)
     {
         int count = Prune(activeRoots);
-        ReturnSpaceToDisk();
+        if (count > 0) ReturnSpaceToDisk();
         return count;
     }
 
@@ -696,6 +698,8 @@ public sealed class IndexStore : IDisposable, IIndexerStore
     /// Returns how many went.</summary>
     public int Prune(IReadOnlyList<string> roots)
     {
+        // Lost settings look like an empty list: that must never empty the index.
+        if (roots.Count == 0) return 0;
         var prefixes = new List<string>();
         foreach (var root in roots)
         {
@@ -738,13 +742,14 @@ public sealed class IndexStore : IDisposable, IIndexerStore
         });
     }
 
-    /// <summary>Deletes all vectors and segments for files under the specified folders (or all folders if null),
+    /// <summary>Deletes all vectors and segments for files under the specified folders (all folders if null, none if empty),
     /// resetting those files to 'pending' for fresh re-embedding.</summary>
     public void ClearVectors(IReadOnlyList<string>? roots = null)
     {
+        if (roots is { Count: 0 }) return;
         _db.Transaction(() =>
         {
-            if (roots is null || roots.Count == 0)
+            if (roots is null)
             {
                 _db.Run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE kind != 'name')");
                 _db.Run("DELETE FROM segments WHERE kind != 'name'");
