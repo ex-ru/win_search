@@ -6,8 +6,8 @@ namespace WAI.Tests;
 
 public sealed class StartupSettingsTests
 {
-    private const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-    private const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    private static readonly string RunKey = Settings.RegistryPrefix + @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private static readonly string ApprovedKey = Settings.RegistryPrefix + @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     [Fact]
     public void StartWithWindows_SetTrue_SetsRegistryAndGetterReturnsTrue()
@@ -124,6 +124,33 @@ public sealed class StartupSettingsTests
         finally
         {
             settings.StartWithWindows = initial;
+        }
+    }
+
+    [Fact]
+    public void LoadingSettingsLeavesAutostartAlone()
+    {
+        string? before = Environment.GetEnvironmentVariable("WAI_HOME");
+        string home = Path.Combine(Path.GetTempPath(), "WAI-autostart-" + Guid.NewGuid().ToString("N"));
+        Environment.SetEnvironmentVariable("WAI_HOME", home);
+        try
+        {
+            Directory.CreateDirectory(home);
+            new Settings { Folders = [home] }.Save();
+            Assert.DoesNotContain(nameof(Settings.StartWithWindows), File.ReadAllText(Settings.Path));
+
+            // A file written by 1.2.7 or older still carries the value.
+            File.WriteAllText(Settings.Path, """{"StartWithWindows":false,"SetupDone":true,"Folders":["C:\\x"]}""");
+            using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+            run.SetValue(AppConstants.AppName, "marker");
+            Settings.Load();
+            Assert.Equal("marker", run.GetValue(AppConstants.AppName));
+            run.DeleteValue(AppConstants.AppName);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WAI_HOME", before);
+            Directory.Delete(home, true);
         }
     }
 }

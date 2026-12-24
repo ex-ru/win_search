@@ -471,8 +471,10 @@ public sealed class Indexer : System.IDisposable
                 {
                     results = Commit(prepared);
                 }
-                catch (WorkerError error) when (error.Failure != WorkerError.Kind.NotFound)
+                catch (WorkerError error) when (error.Failure is WorkerError.Kind.Died or WorkerError.Kind.Failed)
                 {
+                    // A helper that never started ends the run instead: the
+                    // files stay queued and no attempt is counted against them.
                     // A dead helper used to end the whole run, leaving the
                     // file that killed it first in line to kill the next run
                     // too. Now the run goes on without it; the file is tried
@@ -597,7 +599,13 @@ public sealed class Indexer : System.IDisposable
         {
             if (_workers.Count == 0)
             {
-                var started = _makeEmbedder();
+                IEmbedder started;
+                try { started = _makeEmbedder(); }
+                catch (WorkerError error) when (error.Failure is WorkerError.Kind.Died or WorkerError.Kind.Failed)
+                {
+                    throw WorkerError.NotStarted(error);
+                }
+
                 _vectorDimension = started.Info.Dim;
                 string fingerprint = $"{started.Info.VectorSource} | {_options.Fingerprint}";
                 try

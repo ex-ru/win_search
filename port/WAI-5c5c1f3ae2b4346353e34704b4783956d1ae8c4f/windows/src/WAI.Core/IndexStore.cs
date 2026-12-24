@@ -150,6 +150,11 @@ public sealed class IndexStore : IDisposable, IIndexerStore
 
     /// <summary>The main index's file in the index folder.</summary>
     public const string MainFile = "index.sqlite";
+
+    /// <summary>Each model keeps its own index; the default one keeps the original names.</summary>
+    public static string MainFileFor(string model) => model == ModelCatalog.DefaultModelId ? MainFile : $"index_{model}.db";
+    public static string CodeFileFor(string model) => model == ModelCatalog.DefaultModelId ? CodeFile : $"code_{model}.db";
+
     /// <summary>The code index is a file of its own beside it.</summary>
     public const string CodeFile = "code.sqlite";
 
@@ -196,10 +201,18 @@ public sealed class IndexStore : IDisposable, IIndexerStore
         Directory = directory;
         FilePath = System.IO.Path.Combine(directory, fileName);
         _db = new Database(FilePath);
-        Migrate();
         IsCodeIndex = isCodeIndex ?? (System.IO.Path.GetFileNameWithoutExtension(fileName).Equals("code", StringComparison.OrdinalIgnoreCase)
             || System.IO.Path.GetFileNameWithoutExtension(fileName).StartsWith("code_", StringComparison.OrdinalIgnoreCase));
-        _db.Execute("CREATE INDEX IF NOT EXISTS files_path_windows ON files(path COLLATE WAI_PATH)");
+        try
+        {
+            Migrate();
+            _db.Execute("CREATE INDEX IF NOT EXISTS files_path_windows ON files(path COLLATE WAI_PATH)");
+        }
+        catch
+        {
+            _db.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Bytes on disk: the database and its write-ahead log.</summary>

@@ -169,8 +169,20 @@ public sealed class Engine : IDisposable
             ModelFiles.EnsureModelAsync(definition, ModelFiles.InstalledDirectory, null, ct).GetAwaiter().GetResult();
         lock (_searchGate) OpenStores();
         Say(changes is null ? "Проверка выбранных папок…" : "Обновление изменённых файлов…");
-        int failures = IndexOne(_store!, new IndexOptions(), configuration, changes, ct);
-        if (configuration.Code) failures += IndexOne(_codeStore!, new IndexOptions { Code = true }, configuration, changes, ct);
+        int failures;
+        try
+        {
+            failures = IndexOne(_store!, new IndexOptions(), configuration, changes, ct);
+            if (configuration.Code) failures += IndexOne(_codeStore!, new IndexOptions { Code = true }, configuration, changes, ct);
+        }
+        catch (WorkerError ex) when (ex.Failure == WorkerError.Kind.NotStarted)
+        {
+            ct.ThrowIfCancellationRequested();
+            ErrorLog.Write("index: " + ex.Message);
+            RefreshSearchers();
+            Say("Не удалось запустить модуль модели. Файлы остались в очереди, поиск по словам работает. Подробности в журнале.");
+            return;
+        }
         ct.ThrowIfCancellationRequested();
         RefreshSearchers();
         Say(failures == 0 ? "Готово к поиску" : $"Готово к поиску. Не удалось прочитать файлов: {failures}. Подробности в журнале.");
@@ -339,15 +351,18 @@ public sealed class Engine : IDisposable
     public FolderVectorStats? GetTotalStats() => ReadStores<FolderVectorStats?>(() => _store!.GetTotalStats(), null);
     public long GetDatabaseFileSize() => IndexStore.SizeOf(Path.Combine(Settings.IndexDir, GetMainIndexFileName()));
 
-    public void ResetIndex(IReadOnlyList<string>? roots = null)
+    /// <returns>False when the index could not be cleared; the reason is in the log.</returns>
+    public bool ResetIndex(IReadOnlyList<string>? roots = null)
     {
         lock (_controlGate)
         {
-            if (_disposed) return;
+            if (_disposed) return false;
+            bool cleared = false;
             StopIndexing(); DropQueryWorker();
             try
             {
                 lock (_searchGate) { OpenStores(); _store?.ClearVectors(roots); _codeStore?.ClearVectors(roots); RefreshSearchers(); }
+                cleared = true;
                 Say("Индекс очищен. Подготовка к повторной обработке…");
             }
             catch (Exception ex) { ErrorLog.Write("ResetIndex: " + ex); Say("Не удалось очистить индекс: " + FirstLine(ex.Message)); }
@@ -355,6 +370,7 @@ public sealed class Engine : IDisposable
             _cachedProgress = (0, 0);
             RefreshProgressCache();
             RequestIndex();
+            return cleared;
         }
     }
 
@@ -366,8 +382,8 @@ public sealed class Engine : IDisposable
         return (report.Candidates.Count, estimate.Seconds, estimate.Files);
     }
 
-    public string GetMainIndexFileName(string? model = null) => (model ?? _configuration.Model) is "gemma2" ? IndexStore.MainFile : $"index_{model ?? _configuration.Model}.db";
-    public string GetCodeIndexFileName(string? model = null) => (model ?? _configuration.Model) is "gemma2" ? IndexStore.CodeFile : $"code_{model ?? _configuration.Model}.db";
+    public string GetMainIndexFileName(string? model = null) => IndexStore.MainFileFor(model ?? _configuration.Model);
+    public string GetCodeIndexFileName(string? model = null) => IndexStore.CodeFileFor(model ?? _configuration.Model);
 
     // Caller holds _searchGate; stores are switched only after the index loop stopped.
     private void OpenStores()

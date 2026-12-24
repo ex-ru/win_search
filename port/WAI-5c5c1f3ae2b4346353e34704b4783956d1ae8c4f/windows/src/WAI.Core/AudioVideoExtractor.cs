@@ -267,7 +267,8 @@ public static class AudioVideoExtractor
             ct.ThrowIfCancellationRequested();
             process.Start();
             JobObjectManager.AssignProcess(process, isBackground: true);
-            using var interrupted = ct.Register(() => StopProcess(process));
+            using var interrupted = ct.Register(() => ChildProcess.Stop(process));
+            using var guard = new StallGuard(process, StallLimit);
             var stderrTask = process.StandardError.ReadToEndAsync();
             var stdout = process.StandardOutput.BaseStream;
             byte[] chunk = new byte[64 * 1024];
@@ -304,6 +305,7 @@ public static class AudioVideoExtractor
 
             await process.WaitForExitAsync(ct);
             string stderr = await stderrTask;
+            ThrowIfStalled(guard);
             if (process.ExitCode != 0 && pieces.Count == 0 && buffer.Count == 0)
             {
                 throw ExtractError.Unreadable("audio decoding failed: " + Tail(stderr));
@@ -449,10 +451,12 @@ public static class AudioVideoExtractor
         ct.ThrowIfCancellationRequested();
         process.Start();
         JobObjectManager.AssignProcess(process, isBackground: true);
-        using var interrupted = ct.Register(() => StopProcess(process));
+        using var interrupted = ct.Register(() => ChildProcess.Stop(process));
+        using var guard = new StallGuard(process, StallLimit);
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync(ct);
+        ThrowIfStalled(guard);
         return (process.ExitCode, await stdoutTask, await stderrTask);
     }
 
@@ -463,12 +467,14 @@ public static class AudioVideoExtractor
         ct.ThrowIfCancellationRequested();
         process.Start();
         JobObjectManager.AssignProcess(process, isBackground: true);
-        using var interrupted = ct.Register(() => StopProcess(process));
+        using var interrupted = ct.Register(() => ChildProcess.Stop(process));
+        using var guard = new StallGuard(process, StallLimit);
         var stderrTask = process.StandardError.ReadToEndAsync();
         using var memory = new System.IO.MemoryStream();
         await process.StandardOutput.BaseStream.CopyToAsync(memory, ct);
         await process.WaitForExitAsync(ct);
         string stderr = await stderrTask;
+        ThrowIfStalled(guard);
         if (process.ExitCode != 0)
         {
             throw ExtractError.Unreadable("ffmpeg failed: " + Tail(stderr));
@@ -487,15 +493,13 @@ public static class AudioVideoExtractor
         }
     }
 
-    private static void StopProcess(System.Diagnostics.Process process)
+    // FFmpeg waiting on a dead network share or a broken file would otherwise
+    // hold the whole indexing pass.
+    private static readonly System.TimeSpan StallLimit = System.TimeSpan.FromMinutes(2);
+
+    private static void ThrowIfStalled(StallGuard guard)
     {
-        try
-        {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            process.WaitForExit(3000);
-        }
-        catch (System.InvalidOperationException) { }
-        catch (System.ComponentModel.Win32Exception) { }
+        if (guard.Stalled) throw ExtractError.Unreadable("ffmpeg stopped responding");
     }
 
     private static string Tail(string stderr, int max = 300)

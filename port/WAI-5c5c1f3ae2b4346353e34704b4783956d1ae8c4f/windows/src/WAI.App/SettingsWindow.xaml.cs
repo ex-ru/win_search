@@ -20,6 +20,12 @@ public partial class SettingsWindow : Window
     private string _hotkey;
     private CancellationTokenSource? _modelDownloadCts;
     private bool _isDownloadingModel;
+    // Edited here, written to the settings only when they are applied, so
+    // "Cancel" leaves the saved list alone.
+    private readonly List<string> _folders;
+
+    // Replaced in tests, where a message box would block.
+    internal Action<string, MessageBoxImage> Notify { get; set; }
 
     public SettingsWindow(Settings settings, Engine? engine = null, MainWindow? mainWindow = null, Action? onApplyCallback = null)
     {
@@ -27,11 +33,12 @@ public partial class SettingsWindow : Window
         _engine = engine;
         _mainWindow = mainWindow;
         _onApplyCallback = onApplyCallback;
+        _folders = [.. settings.Folders];
+        Notify = (text, image) => MessageBox.Show(this, text, Loc.SettingsTitle, MessageBoxButton.OK, image);
         Loc.CurrentLanguage = _settings.Language;
         _hotkey = string.IsNullOrWhiteSpace(settings.Hotkey) ? "ctrl+space" : settings.Hotkey;
         InitializeComponent();
         try { Icon = AppIcon.Wpf; } catch { }
-        Closing += (_, _) => { try { _modelDownloadCts?.Cancel(); } catch { } };
 
         RefreshFolders();
         Hotkey.Text = Display(_hotkey);
@@ -45,7 +52,7 @@ public partial class SettingsWindow : Window
         TxtOpacityValue.Text = $"{(int)SliderOpacity.Value}%";
 
         TextAppVersion.Text = $"v{AppConstants.Version} Windows";
-        UpdateLanguageToggleButtons(_settings.Language);
+        UpdateLanguageToggleButtons(Loc.CurrentLanguage);
         UpdateTextsForLanguage();
         ApplyTheme(ThemeManager.IsDark(_settings.Theme));
 
@@ -58,7 +65,7 @@ public partial class SettingsWindow : Window
     private void RefreshFolders()
     {
         Folders.ItemsSource = null;
-        Folders.ItemsSource = _settings.Folders.ToList();
+        Folders.ItemsSource = _folders.ToList();
         UpdateFolderStats();
     }
 
@@ -66,11 +73,9 @@ public partial class SettingsWindow : Window
     {
         using var dlg = new FolderBrowserDialog { Description = Loc.IsRu ? "Выберите папку для индексации WAI" : "Select folder for WAI indexing" };
         if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK &&
-            !_settings.Folders.Contains(dlg.SelectedPath, StringComparer.OrdinalIgnoreCase))
+            !_folders.Contains(dlg.SelectedPath, StringComparer.OrdinalIgnoreCase))
         {
-            _settings.Folders.Add(dlg.SelectedPath);
-            _settings.SetupDone = true;
-            _settings.Save();
+            _folders.Add(dlg.SelectedPath);
             RefreshFolders();
         }
     }
@@ -79,15 +84,12 @@ public partial class SettingsWindow : Window
     {
         if (Folders.SelectedItem is string s)
         {
-            _settings.Folders.Remove(s);
-            if (_settings.Folders.Count > 0)
-                _settings.SetupDone = true;
-            _settings.Save();
+            _folders.Remove(s);
             RefreshFolders();
         }
     }
 
-    private void OnClearFolderVectors(object sender, RoutedEventArgs e)
+    private async void OnClearFolderVectors(object sender, RoutedEventArgs e)
     {
         if (Folders.SelectedItem is not string selectedFolder)
         {
@@ -111,7 +113,7 @@ public partial class SettingsWindow : Window
         {
             if (_engine is not null)
             {
-                _engine.ResetIndex([selectedFolder]);
+                if (!await ResetIndexAsync([selectedFolder]) || !IsLoaded) return;
                 MessageBox.Show(this,
                     Loc.IsRu
                         ? $"Векторный индекс для папки:\n{selectedFolder}\nуспешно сброшен. Фоновая переиндексация запущена."
@@ -131,7 +133,7 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void OnClearAllVectors(object sender, RoutedEventArgs e)
+    private async void OnClearAllVectors(object sender, RoutedEventArgs e)
     {
         var result = MessageBox.Show(this,
             Loc.IsRu
@@ -145,7 +147,7 @@ public partial class SettingsWindow : Window
         {
             if (_engine is not null)
             {
-                _engine.ResetIndex(_settings.Folders);
+                if (!await ResetIndexAsync([.. _settings.Folders]) || !IsLoaded) return;
                 MessageBox.Show(this,
                     Loc.IsRu ? "Векторный индекс успешно очищен.\nФоновая переиндексация запущена." : "Vector index cleared successfully.\nBackground re-indexing started.",
                     Loc.IsRu ? "Готово" : "Done",
@@ -161,6 +163,32 @@ public partial class SettingsWindow : Window
                     MessageBoxImage.Information);
             }
         }
+    }
+
+    // Clearing waits for the indexer to stop and rewrites the database: off the
+    // UI thread, with the maintenance buttons disabled meanwhile.
+    private async Task<bool> ResetIndexAsync(IReadOnlyList<string> folders)
+    {
+        bool cleared = await RunMaintenance(engine => engine.ResetIndex(folders));
+        if (!cleared && IsLoaded)
+            Notify(Loc.IsRu ? "Не удалось очистить индекс. Подробности в журнале." : "Could not clear the index. See the log for details.",
+                MessageBoxImage.Warning);
+        UpdateFolderStats();
+        return cleared;
+    }
+
+    private async Task<T> RunMaintenance<T>(Func<Engine, T> work)
+    {
+        SetMaintenanceEnabled(false);
+        try { return await Task.Run(() => work(_engine!)); }
+        finally { SetMaintenanceEnabled(true); }
+    }
+
+    private void SetMaintenanceEnabled(bool enabled)
+    {
+        BtnClearFolderVectors.IsEnabled = enabled;
+        BtnClearAllVectors.IsEnabled = enabled;
+        BtnPurgeOrphaned.IsEnabled = enabled;
     }
 
     private void OnAboutClick(object sender, RoutedEventArgs e)
@@ -308,11 +336,11 @@ public partial class SettingsWindow : Window
         });
     }
 
-    private void OnPurgeOrphaned(object sender, RoutedEventArgs e)
+    private async void OnPurgeOrphaned(object sender, RoutedEventArgs e)
     {
         if (_engine is null) return;
-        var orphaned = _engine.GetOrphanedStats();
-        if (orphaned is null || orphaned.Files == 0) return;
+        var orphaned = await RunMaintenance(engine => engine.GetOrphanedStats());
+        if (orphaned is null || orphaned.Files == 0 || !IsLoaded) return;
 
         string sizeStr = $"{orphaned.VectorMegabytes:F2} {(Loc.IsRu ? "МБ" : "MB")}";
         var res = MessageBox.Show(this,
@@ -323,7 +351,8 @@ public partial class SettingsWindow : Window
 
         if (res == MessageBoxResult.Yes)
         {
-            int purged = _engine.PurgeOrphaned();
+            int purged = await RunMaintenance(engine => engine.PurgeOrphaned());
+            if (!IsLoaded) return;
             UpdateFolderStats();
             MessageBox.Show(this,
                 Loc.IsRu ? $"Очищено {purged} файлов и векторов удаленных папок из базы." : $"Purged {purged} files and vectors of removed folders from index.",
@@ -351,7 +380,6 @@ public partial class SettingsWindow : Window
 
     private void SetLanguage(string lang)
     {
-        _settings.Language = lang;
         Loc.CurrentLanguage = lang;
         UpdateLanguageToggleButtons(lang);
         UpdateTextsForLanguage();
@@ -483,23 +511,33 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private bool _cancelled;
+    // Set once "Save" has applied the settings or "Cancel" has dropped them:
+    // closing must not apply them again.
+    private bool _settled;
 
     private void OnCancel(object sender, RoutedEventArgs e)
     {
-        _cancelled = true;
+        _settled = true;
+        if (Loc.CurrentLanguage != _settings.Language)
+        {
+            Loc.CurrentLanguage = _settings.Language;
+            _mainWindow?.UpdateLocalization();
+        }
         try { DialogResult = false; } catch { }
         Close();
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        if (!_cancelled)
+        if (!_settled && !ApplyAndNotify())
         {
-            ApplyCurrentSettings();
-            _onApplyCallback?.Invoke();
+            e.Cancel = true;
+            return;
         }
+        _settled = true;
         base.OnClosing(e);
+        if (e.Cancel) return;
+        try { _modelDownloadCts?.Cancel(); } catch { }
     }
 
     public sealed record HardwareComboItem(string Id, string Title);
@@ -710,8 +748,8 @@ public partial class SettingsWindow : Window
     {
         if (_isDownloadingModel)
         {
-            MessageBox.Show(this, Loc.IsRu ? "Дождитесь загрузки модели или отмените её." : "Wait for the model download or cancel it.",
-                Loc.SettingsTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+            Notify(Loc.IsRu ? "Дождитесь загрузки модели или отмените её." : "Wait for the model download or cancel it.",
+                MessageBoxImage.Information);
             return false;
         }
         string updateSource = UpdateSource.Text.Trim();
@@ -723,9 +761,9 @@ public partial class SettingsWindow : Window
         }
         else if (!Path.IsPathFullyQualified(updateSource) && !updateSource.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show(this,
+            Notify(
                 Loc.IsRu ? "Укажите абсолютный путь к папке обновлений или оставьте пустым для GitHub." : "Specify the absolute path to update directory or leave empty for GitHub.",
-                Loc.SettingsTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBoxImage.Warning);
             return false;
         }
         _settings.Hotkey = _hotkey;
@@ -770,33 +808,41 @@ public partial class SettingsWindow : Window
             _settings.LastUpdateCheck = null;
         _settings.UpdateSource = updateSource;
         _settings.StartWithWindows = Startup.IsChecked == true;
+        if (!_settings.Folders.SequenceEqual(_folders))
+            _settings.Folders = [.. _folders];
         if (_settings.Folders.Count > 0)
             _settings.SetupDone = true;
-        _settings.Save();
+        try { _settings.Save(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ErrorLog.Write("Settings: " + ex);
+            Notify((Loc.IsRu ? "Не удалось сохранить настройки: " : "Could not save the settings: ") + ex.Message, MessageBoxImage.Warning);
+            return false;
+        }
+        return true;
+    }
+
+    private bool ApplyAndNotify()
+    {
+        if (!ApplyCurrentSettings()) return false;
+        _onApplyCallback?.Invoke();
+        if (_mainWindow is not null)
+        {
+            _mainWindow.ApplyLook();
+            _mainWindow.UpdateLocalization();
+        }
         return true;
     }
 
     private void OnApply(object sender, RoutedEventArgs e)
     {
-        if (!ApplyCurrentSettings()) return;
-        _onApplyCallback?.Invoke();
-        ApplyTheme(ThemeManager.IsDark(_settings.Theme));
-        if (_mainWindow is not null)
-        {
-            _mainWindow.ApplyLook();
-            _mainWindow.UpdateLocalization();
-        }
+        if (ApplyAndNotify()) ApplyTheme(ThemeManager.IsDark(_settings.Theme));
     }
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
-        if (!ApplyCurrentSettings()) return;
-        _onApplyCallback?.Invoke();
-        if (_mainWindow is not null)
-        {
-            _mainWindow.ApplyLook();
-            _mainWindow.UpdateLocalization();
-        }
+        if (!ApplyAndNotify()) return;
+        _settled = true;
         try { DialogResult = true; } catch { }
         Close();
     }
@@ -938,7 +984,7 @@ public partial class SettingsWindow : Window
                 Background = (System.Windows.Media.Brush)Resources["WindowBackgroundBrush"];
                 Foreground = (System.Windows.Media.Brush)Resources["WindowForegroundBrush"];
             }
-            UpdateLanguageToggleButtons(_settings.Language);
+            UpdateLanguageToggleButtons(Loc.CurrentLanguage);
         }
         catch { }
     }

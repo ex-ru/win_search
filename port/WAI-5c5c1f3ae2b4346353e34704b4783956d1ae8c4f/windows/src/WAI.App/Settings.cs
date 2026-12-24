@@ -4,6 +4,7 @@
 
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using WAI.Core;
 
@@ -199,11 +200,16 @@ public sealed class Settings
         File.Move(tmp, Path, overwrite: true);
     }
 
-    private const string RunRegistryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-    private const string StartupApprovedRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    /// <summary>Tests put their own key in front, so the real autostart entry is never touched.</summary>
+    internal static string RegistryPrefix { get; set; } = "";
+    private static string RunRegistryKey => RegistryPrefix + @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private static string StartupApprovedRegistryKey => RegistryPrefix + @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     // "Start with Windows": one value under HKCU ...\Run (this user only,
     // no admin), synchronized with StartupApproved\Run so Windows 10/11 does not block it.
+    // The registry is the only copy: read from the settings file, a stale
+    // value would silently rewrite the entry on every load.
+    [JsonIgnore]
     public bool StartWithWindows
     {
         get

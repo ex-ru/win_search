@@ -62,6 +62,25 @@ class WAIClient:
         except json.JSONDecodeError:
             return []
 
+    def read(self, path: str, start_line: int = 1, max_lines: int = 150) -> str:
+        """Reads an indexed file through the native server, which refuses files outside the index."""
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_document_content",
+                "arguments": {"path": path, "start_line": start_line, "max_lines": max_lines},
+            },
+        }
+        proc = subprocess.run(
+            [str(self.exe), "mcp", "--index", str(self.index_dir)],
+            input=json.dumps(request) + "\n", capture_output=True, text=True, encoding="utf-8")
+        try:
+            return json.loads(proc.stdout.splitlines()[0])["result"]["content"][0]["text"]
+        except (IndexError, KeyError, json.JSONDecodeError):
+            return "Error: wai.exe returned no answer."
+
     def get_status(self) -> str:
         """Returns statistics of the current index."""
         cmd = [str(self.exe), "status", "--index", str(self.index_dir)]
@@ -106,39 +125,13 @@ try:
     @mcp.tool()
     def read_document_content(path: str, start_line: int = 1, max_lines: int = 150) -> str:
         """
-        Safely reads plain text or code from a local file in strictly Read-Only mode.
+        Safely reads an indexed file in strictly Read-Only mode. Files outside the index are refused.
 
         :param path: Absolute path to the file.
         :param start_line: Starting line number (1-based, default: 1).
         :param max_lines: Maximum number of lines to return (default: 150).
         """
-        file_path = Path(path)
-        if not file_path.is_file():
-            return f"File not found: '{path}'"
-
-        # Guardrail against sensitive system paths
-        lower = str(file_path).lower()
-        if "system32\\config" in lower or "sam" in lower:
-            return "Access denied: Reading system security files is restricted."
-
-        try:
-            lines = []
-            curr = 1
-            end = start_line + max_lines - 1
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if curr >= start_line and curr <= end:
-                        lines.append(line)
-                    if curr > end:
-                        break
-                    curr += 1
-
-            res = f"### Content: {file_path.name} (lines {start_line}..{min(curr - 1, end)})\n```\n" + "".join(lines) + "\n```"
-            if curr > end:
-                res += f"\n*(truncated at line {end}; call again with start_line={end + 1} to continue)*"
-            return res
-        except Exception as e:
-            return f"Error reading file: {e}"
+        return _client.read(path, start_line=start_line, max_lines=max_lines)
 
     @mcp.tool()
     def get_index_status() -> str:

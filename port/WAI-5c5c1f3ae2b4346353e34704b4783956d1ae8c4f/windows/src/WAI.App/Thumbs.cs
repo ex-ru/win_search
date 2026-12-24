@@ -7,9 +7,11 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using WAI.Core;
 
 namespace WAI.App;
 
@@ -50,9 +52,7 @@ public static class Thumbs
         {
             using var src = Image.FromFile(path);
             using var thumb = Fit(src, Size);
-            Directory.CreateDirectory(Dir);
-            thumb.Save(dest, ImageFormat.Jpeg);
-            return dest;
+            return Publish(dest, tmp => { thumb.Save(tmp, ImageFormat.Jpeg); return true; });
         }
         catch { return null; }
     }
@@ -67,19 +67,35 @@ public static class Thumbs
         if (ffmpeg is null) return null;
         try
         {
-            Directory.CreateDirectory(Dir);
-            string tmp = dest + ".tmp.jpg";
-            var psi = new System.Diagnostics.ProcessStartInfo(ffmpeg,
-                $"-hide_banner -v error -ss {seconds:0.0} -i \"{path}\" -frames:v 1 -vf scale={Size}:-1 \"{tmp}\"")
-            { UseShellExecute = false, CreateNoWindow = true };
-            using var p = System.Diagnostics.Process.Start(psi);
-            if (p is null) return null;
-            if (!p.WaitForExit(30000) || p.ExitCode != 0 || !File.Exists(tmp)) return null;
-            if (File.Exists(dest)) File.Delete(dest);
-            File.Move(tmp, dest);
-            return dest;
+            return Publish(dest, tmp => ChildProcess.Run(
+                new System.Diagnostics.ProcessStartInfo(ffmpeg, FrameArguments(path, seconds, tmp)),
+                TimeSpan.FromSeconds(30)) is { Exit: 0 });
         }
         catch { return null; }
+    }
+
+    // FFmpeg reads only a decimal point, whatever the system language is.
+    internal static string FrameArguments(string path, double seconds, string output) => string.Create(CultureInfo.InvariantCulture,
+        $"-hide_banner -v error -ss {seconds:0.0} -i \"{path}\" -frames:v 1 -vf scale={Size}:-1 \"{output}\"");
+
+    /// <summary>Writes to a file of its own, then moves it into place: two requests for the
+    /// same thumbnail don't touch each other, and nobody sees half a picture.</summary>
+    internal static string? Publish(string dest, Func<string, bool> write)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+        string tmp = $"{dest}.{Guid.NewGuid():N}.tmp.jpg";
+        try
+        {
+            if (!write(tmp) || !File.Exists(tmp)) return null;
+            try { File.Move(tmp, dest, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Another request put the same picture there and it is in use.
+                if (!File.Exists(dest)) return null;
+            }
+            return dest;
+        }
+        finally { try { File.Delete(tmp); } catch { } }
     }
 
     private static Bitmap Fit(Image src, int max)

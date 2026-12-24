@@ -658,37 +658,7 @@ public static class GitFiles
     {
         try
         {
-            var start = new ProcessStartInfo
-            {
-                FileName = exe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            start.ArgumentList.Add("--version");
-            using var process = Process.Start(start);
-            if (process == null)
-            {
-                return false;
-            }
-
-            process.WaitForExit(15000);
-            if (!process.HasExited)
-            {
-                try
-                {
-                    process.Kill();
-                }
-                catch
-                {
-                    // Already gone.
-                }
-
-                return false;
-            }
-
-            return process.ExitCode == 0;
+            return ChildProcess.Run(new ProcessStartInfo(exe, "--version"), TimeSpan.FromSeconds(15)) is { Exit: 0 };
         }
         catch
         {
@@ -710,10 +680,6 @@ public static class GitFiles
             var start = new ProcessStartInfo
             {
                 FileName = git,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
             };
             start.ArgumentList.Add("-C");
@@ -724,18 +690,11 @@ public static class GitFiles
             start.ArgumentList.Add("--others");
             start.ArgumentList.Add("--exclude-standard");
             start.Environment["GIT_OPTIONAL_LOCKS"] = "0";
-            using var process = Process.Start(start);
-            if (process == null)
-            {
-                return null;
-            }
-
-            string output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(30000);
-            if (process.HasExited && process.ExitCode == 0)
+            // Two minutes: listing untracked files of a big repository from a cold disk is slow.
+            if (ChildProcess.Run(start, TimeSpan.FromMinutes(2)) is { Exit: 0 } result)
             {
                 var kept = new HashSet<string>(StringComparer.Ordinal);
-                foreach (string entry in output.Split('\0'))
+                foreach (string entry in result.Output.Split('\0'))
                 {
                     if (entry.Length > 0)
                     {
@@ -744,18 +703,6 @@ public static class GitFiles
                 }
 
                 return kept;
-            }
-
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill();
-                }
-            }
-            catch
-            {
-                // Already gone.
             }
 
             return null;
