@@ -1,0 +1,58 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Light colors of the search window. Dark.xaml and Light.xaml must define the same keys. -->
+
+  <!-- Window -->
+  <SolidColorBrush x:Key="WindowSurfaceBrush" Color="#F8F9FA" />
+  <SolidColorBrush x:Key="WindowBorderBrush" Color="#D1D5DB" />
+  <SolidColorBrush x:Key="StatusBrush" Color="#475569" />
+
+  <!-- Logo -->
+  <SolidColorBrush x:Key="MascotBadgeBackgroundBrush" Color="#E0F2FE" />
+  <SolidColorBrush x:Key="MascotBadgeBorderBrush" Color="#7DD3FC" />
+  <SolidColorBrush x:Key="MascotTextBrush" Color="#0284C7" />
+  <SolidColorBrush x:Key="MascotSubtitleBrush" Color="#64748B" />
+
+  <!-- Search box -->
+  <SolidColorBrush x:Key="QueryBackgroundBrush" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="QueryForegroundBrush" Color="#0F172A" />
+  <SolidColorBrush x:Key="QueryCaretBrush" Color="#0F172A" />
+  <SolidColorBrush x:Key="SearchPromptBrush" Color="#94A3B8" />
+  <SolidColorBrush x:Key="SemanticPillBackgroundBrush" Color="#E0F2FE" />
+  <SolidColorBrush x:Key="SemanticPillBorderBrush" Color="#38BDF8" />
+  <SolidColorBrush x:Key="SemanticPillForegroundBrush" Color="#0284C7" />
+  <SolidColorBrush x:Key="ClearButtonBackgroundBrush" Color="#E2E8F0" />
+  <SolidColorBrush x:Key="ClearButtonForegroundBrush" Color="#475569" />
+  <SolidColorBrush x:Key="ClearButtonHoverBrush" Color="#CBD5E1" />
+
+  <!-- Header buttons -->
+  <SolidColorBrush x:Key="HeaderButtonBackgroundBrush" Color="#E2E8F0" />
+  <SolidColorBrush x:Key="HeaderButtonForegroundBrush" Color="#1E293B" />
+  <SolidColorBrush x:Key="HeaderButtonHoverBrush" Color="#CBD5E1" />
+
+  <!-- Filter chips -->
+  <SolidColorBrush x:Key="FilterChipBackgroundBrush" Color="#E2E8F0" />
+  <SolidColorBrush x:Key="FilterChipBorderBrush" Color="#CBD5E1" />
+  <SolidColorBrush x:Key="FilterChipForegroundBrush" Color="#334155" />
+  <SolidColorBrush x:Key="FilterChipHoverBackgroundBrush" Color="#F1F5F9" />
+
+  <!-- Results and preview -->
+  <SolidColorBrush x:Key="ResultTitleBrush" Color="#0F172A" />
+  <SolidColorBrush x:Key="ResultDetailBrush" Color="#475569" />
+  <SolidColorBrush x:Key="ResultBodyBrush" Color="#1E293B" />
+  <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="CardBorderBrush" Color="#E2E8F0" />
+  <SolidColorBrush x:Key="PreviewImageBackgroundBrush" Color="#F1F5F9" />
+  <SolidColorBrush x:Key="ActionButtonBackgroundBrush" Color="#F1F5F9" />
+  <SolidColorBrush x:Key="ActionButtonForegroundBrush" Color="#0F172A" />
+  <SolidColorBrush x:Key="ActionButtonBorderBrush" Color="#CBD5E1" />
+
+  <!-- Key hints -->
+  <SolidColorBrush x:Key="KeycapBackgroundBrush" Color="#E2E8F0" />
+  <SolidColorBrush x:Key="KeycapBorderBrush" Color="#CBD5E1" />
+  <SolidColorBrush x:Key="KeycapForegroundBrush" Color="#1E293B" />
+
+  <!-- Scroll bar -->
+  <SolidColorBrush x:Key="ScrollThumbBrush" Color="#CBD5E1" />
+  <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#94A3B8" />
+</ResourceDictionary>

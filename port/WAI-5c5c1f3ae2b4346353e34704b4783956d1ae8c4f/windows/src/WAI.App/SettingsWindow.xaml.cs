@@ -332,7 +332,7 @@ public partial class SettingsWindow : Window
                     }
                 });
             }
-            catch { }
+            catch (Exception ex) { ErrorLog.Write("folder statistics: " + ex.Message); }
         });
     }
 

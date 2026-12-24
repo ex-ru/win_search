@@ -250,10 +250,7 @@ public sealed class IndexStore : IDisposable, IIndexerStore
     /// </summary>
     public FolderVectorStats GetFolderStats(string folder)
     {
-        string prefix = NormalizePath(folder);
-        if (!prefix.EndsWith('/'))
-            prefix += "/";
-
+        var scope = new PathScope([folder]);
         int files = 0;
         int segments = 0;
         int vectors = 0;
@@ -265,8 +262,8 @@ public sealed class IndexStore : IDisposable, IIndexerStore
                 "SELECT COUNT(DISTINCT f.id), COUNT(s.id), COUNT(s.vec), COALESCE(SUM(LENGTH(s.vec)), 0) " +
                 "FROM files f " +
                 "LEFT JOIN segments s ON s.file = f.id " +
-                "WHERE f.path COLLATE WAI_PATH >= ? AND f.path COLLATE WAI_PATH < ?",
-                [SqlValue.Text(prefix), SqlValue.Text(prefix[..^1] + "0")],
+                "WHERE " + PathScope.Inside("f.path"),
+                scope.Values,
                 r =>
                 {
                     files = (int)r.GetInt64(0);
@@ -275,7 +272,7 @@ public sealed class IndexStore : IDisposable, IIndexerStore
                     bytes = r.GetInt64(3);
                 });
         }
-        catch { }
+        catch (Exception error) { LocalLog.Error("folder statistics", error); }
 
         return new FolderVectorStats(folder, files, segments, vectors, bytes);
     }
@@ -305,7 +302,7 @@ public sealed class IndexStore : IDisposable, IIndexerStore
                     bytes = r.GetInt64(3);
                 });
         }
-        catch { }
+        catch (Exception error) { LocalLog.Error("index statistics", error); }
 
         return new FolderVectorStats("Все папки", files, segments, vectors, bytes);
     }
@@ -363,7 +360,7 @@ public sealed class IndexStore : IDisposable, IIndexerStore
                     }
                 });
         }
-        catch { }
+        catch (Exception error) { LocalLog.Error("statistics of removed folders", error); }
 
         return new FolderVectorStats("Неактивные / удаленные папки", files, segments, vectors, bytes);
     }
@@ -375,8 +372,15 @@ public sealed class IndexStore : IDisposable, IIndexerStore
     public int PurgeOrphaned(IReadOnlyList<string> activeRoots)
     {
         int count = Prune(activeRoots);
-        try { _db.Execute("VACUUM;"); } catch { }
+        ReturnSpaceToDisk();
         return count;
+    }
+
+    /// <summary>Best effort: the data is already deleted, only the file stays large.</summary>
+    private void ReturnSpaceToDisk()
+    {
+        try { _db.Execute("VACUUM;"); }
+        catch (Exception error) { LocalLog.Error("database compaction", error); }
     }
 
     /// <summary>
@@ -400,7 +404,7 @@ public sealed class IndexStore : IDisposable, IIndexerStore
                 else if (state == "pending") pending += count;
             });
         }
-        catch { }
+        catch (Exception error) { LocalLog.Error("file counts", error); }
 
         return (done, total, pending, 0);
     }
@@ -590,11 +594,8 @@ public sealed class IndexStore : IDisposable, IIndexerStore
             }
             if (covered)
                 continue;
-            string prefix = NormalizePath(root);
-            if (!prefix.EndsWith('/'))
-                prefix += "/";
-            _db.Query("SELECT " + FileColumns + " FROM files WHERE path COLLATE WAI_PATH >= ? AND path COLLATE WAI_PATH < ?",
-                new[] { SqlValue.Text(prefix), SqlValue.Text(prefix[..^1] + "0") },
+            _db.Query("SELECT " + FileColumns + " FROM files WHERE " + PathScope.Inside("path"),
+                new PathScope([root]).Values,
                 r => output.Add(Record(r)));
         }
         return output;
@@ -754,19 +755,17 @@ public sealed class IndexStore : IDisposable, IIndexerStore
             {
                 foreach (string root in roots)
                 {
-                    string prefix = NormalizePath(root);
-                    if (!prefix.EndsWith('/')) prefix += "/";
-                    _db.Run("DELETE FROM fts WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON s.file = f.id WHERE (f.path COLLATE WAI_PATH = ? OR (f.path COLLATE WAI_PATH >= ? AND f.path COLLATE WAI_PATH < ?)) AND s.kind != 'name')",
-                        new[] { SqlValue.Text(NormalizePath(root)), SqlValue.Text(prefix), SqlValue.Text(prefix[..^1] + "0") });
-                    _db.Run("DELETE FROM segments WHERE file IN (SELECT id FROM files WHERE path COLLATE WAI_PATH = ? OR (path COLLATE WAI_PATH >= ? AND path COLLATE WAI_PATH < ?)) AND kind != 'name'",
-                        new[] { SqlValue.Text(NormalizePath(root)), SqlValue.Text(prefix), SqlValue.Text(prefix[..^1] + "0") });
-                    _db.Run("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL WHERE path COLLATE WAI_PATH = ? OR (path COLLATE WAI_PATH >= ? AND path COLLATE WAI_PATH < ?)",
-                        new[] { SqlValue.Text(NormalizePath(root)), SqlValue.Text(prefix), SqlValue.Text(prefix[..^1] + "0") });
+                    // A root can also be a single file.
+                    SqlValue[] values = [SqlValue.Text(NormalizePath(root)), .. new PathScope([root]).Values];
+                    string files = "SELECT id FROM files WHERE path COLLATE WAI_PATH = ? OR " + PathScope.Inside("path");
+                    _db.Run("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file IN (" + files + ") AND kind != 'name')", values);
+                    _db.Run("DELETE FROM segments WHERE file IN (" + files + ") AND kind != 'name'", values);
+                    _db.Run("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL WHERE id IN (" + files + ")", values);
                 }
                 SetMeta("fingerprint", null);
             }
         });
-        try { _db.Execute("VACUUM;"); } catch { }
+        ReturnSpaceToDisk();
     }
 
     /// <summary>Files waiting to be embedded, in indexing order; <paramref name="only"/>
@@ -1120,5 +1119,10 @@ internal sealed class PathScope
             ?? Array.Empty<SqlValue>();
     }
     public string Sql(string column = "path") => Roots is null ? "" : Roots.Count == 0 ? " AND 0"
-        : " AND (" + string.Join(" OR ", Roots.Select(_ => "(" + column + " COLLATE WAI_PATH >= ? AND " + column + " COLLATE WAI_PATH < ?)")) + ")";
+        : " AND (" + string.Join(" OR ", Roots.Select(_ => Inside(column))) + ")";
+
+    /// <summary>SQL for "in this folder or deeper". Takes the two <see cref="Values"/> of one
+    /// root: its path with the final '/', and the same with '0', the next character after '/'.</summary>
+    public static string Inside(string column) =>
+        "(" + column + " COLLATE WAI_PATH >= ? AND " + column + " COLLATE WAI_PATH < ?)";
 }

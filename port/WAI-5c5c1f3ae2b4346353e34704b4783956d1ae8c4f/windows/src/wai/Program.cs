@@ -41,6 +41,7 @@ internal static class Program
             return 0;
         }
 
+        LocalLog.Sink = message => Console.Error.WriteLine("wai: " + message);
         string command = args[0];
         string indexDir = DefaultIndexDir();
         var rest = new List<string>();
@@ -142,7 +143,7 @@ internal static class Program
         store.Scope = folders;
         using var indexer = MakeIndexer(store, options, workers);
         var sync = indexer.Sync(folders);
-        int recovered = File.Exists(FindPdfium()) ? store.RetryMissingPdfiumFailures() : 0;
+        int recovered = File.Exists(NativeTools.BundledPdfium) ? store.RetryMissingPdfiumFailures() : 0;
         if (recovered > 0) Console.WriteLine($"retry: {recovered} PDFs previously blocked by missing PDFium");
         Console.WriteLine($"sync: +{sync.Added} ~{sync.Changed} ={sync.Unchanged} moved:{sync.Moved} -{sync.Removed}");
         // Leftover pending files (a stopped run) still need reading.
@@ -269,7 +270,7 @@ internal static class Program
         var crawler = new Crawler();
         var extractor = new DefaultExtractor(options,
             new WicImageDecoder(), new CompositeOcrEngine(),
-            new PdfiumEngine(FindPdfium()), FindFFmpeg(), null);
+            new PdfiumEngine(NativeTools.BundledPdfium), NativeTools.FFmpeg(), null);
         var indexer = new Indexer(store, options, crawler, () => MakeEmbedderFor(store.Directory), extractor);
         // A words-only index adopts a words-only fingerprint; when the real
         // model arrives the index is embedded again (vectors can't be mixed).
@@ -353,20 +354,6 @@ internal static class Program
     }
 
     private static bool AnyModelReady() => File.Exists(EmbedExe());
-
-    private static FFmpegPaths FindFFmpeg()
-    {
-        // Test override only: WAI_FFMPEG points at a folder with ffmpeg.exe
-        // + ffprobe.exe (your own install). The ship bundles its own copies
-        // next to the exe; nothing here depends on what's on PATH.
-        if (Environment.GetEnvironmentVariable("WAI_FFMPEG") is { Length: > 0 } dir)
-            return new FFmpegPaths(Path.Combine(dir, "ffmpeg.exe"), Path.Combine(dir, "ffprobe.exe"));
-        string app = AppContext.BaseDirectory;
-        return new FFmpegPaths(Path.Combine(app, "ffmpeg.exe"), Path.Combine(app, "ffprobe.exe"));
-    }
-
-    private static string FindPdfium() =>
-        Path.Combine(AppContext.BaseDirectory, "pdfium.dll");
 
     private static HashSet<FileKind>? ParseKinds(string csv)
     {

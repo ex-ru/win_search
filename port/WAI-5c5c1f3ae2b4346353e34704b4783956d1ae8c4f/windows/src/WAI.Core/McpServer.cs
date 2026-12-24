@@ -544,7 +544,7 @@ public sealed class McpServer : IDisposable
                 mainVectors = c.Vectors;
                 vectorSource = store.Meta("vector_source") ?? "Words-only (EmbeddingGemma not loaded)";
             }
-            catch { }
+            catch (Exception ex) { LocalLog.Error("index status", ex); }
         }
 
         if (codeExists)
@@ -556,7 +556,7 @@ public sealed class McpServer : IDisposable
                 codeSegments = c.Segments;
                 codeVectors = c.Vectors;
             }
-            catch { }
+            catch (Exception ex) { LocalLog.Error("code index status", ex); }
         }
 
         var sb = new StringBuilder();

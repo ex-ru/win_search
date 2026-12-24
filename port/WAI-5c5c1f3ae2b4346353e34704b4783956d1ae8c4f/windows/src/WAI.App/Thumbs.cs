@@ -1,7 +1,7 @@
 // Thumbnails: small JPEGs in %LocalAppData%\WAI\thumbs\, one per file +
 // moment, capped at 200 MB (oldest pruned on startup). Images decode with
-// GDI+; video frames come from FFmpeg at the result's moment (bundled exe,
-// else WAI_FFMPEG test override). Anything missing gives null: the UI
+// GDI+; video frames come from FFmpeg at the result's moment
+// (NativeTools.FFmpeg). Anything missing gives null: the UI
 // shows an icon instead. Never throws.
 
 using System.Drawing;
@@ -63,8 +63,8 @@ public static class Thumbs
         string key = Key(path, $"frame{(int)seconds}");
         string dest = Path.Combine(Dir, key);
         if (File.Exists(dest)) { Touch(dest); return dest; }
-        string? ffmpeg = FindFFmpeg();
-        if (ffmpeg is null) return null;
+        string ffmpeg = WAI.Core.NativeTools.FFmpeg().FFmpegExe;
+        if (!File.Exists(ffmpeg)) return null;
         try
         {
             return Publish(dest, tmp => ChildProcess.Run(
@@ -119,18 +119,5 @@ public static class Thumbs
     private static void Touch(string dest)
     {
         try { File.SetLastWriteTimeUtc(dest, DateTime.UtcNow); } catch { }
-    }
-
-    private static string? FindFFmpeg()
-    {
-        if (Environment.GetEnvironmentVariable("WAI_FFMPEG") is { Length: > 0 } dir)
-        {
-            string f = Path.Combine(dir, "ffmpeg.exe");
-            if (File.Exists(f)) return f;
-        }
-        string next = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
-        if (File.Exists(next)) return next;
-        string localTool = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WAI", "tools", "ffmpeg", "ffmpeg.exe");
-        return File.Exists(localTool) ? localTool : null;
     }
 }

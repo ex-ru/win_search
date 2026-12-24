@@ -50,6 +50,48 @@ public sealed class FailureRecoveryTests : IDisposable
         Assert.Equal("failed", Assert.Single(store.FilesUnder([files])).State);
     }
 
+    [Fact]
+    public void ClearingAFolderLeavesItsNeighboursAlone()
+    {
+        string docs = Path.Combine(_root, "Docs"), deeper = Path.Combine(docs, "2024");
+        string[] neighbours = [Path.Combine(_root, "Docs-old"), Path.Combine(_root, "Docs0"), Path.Combine(_root, "Doc")];
+        foreach (string folder in (string[])[deeper, .. neighbours])
+        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "note.txt"), "enough words to be indexed as one passage");
+        }
+        using var store = new IndexStore(Path.Combine(_root, "db"));
+        Index(store, _root, () => new ZeroEmbedder());
+        Assert.Equal(1, store.GetFolderStats(docs.ToUpperInvariant()).Files);
+
+        store.ClearVectors([docs]);
+
+        Assert.Equal("pending", Assert.Single(store.FilesUnder([docs])).State);
+        Assert.Equal(0, store.GetFolderStats(docs).Vectors);
+        Assert.All(store.FilesUnder(neighbours), f => Assert.Equal("done", f.State));
+        Assert.All(neighbours, folder => Assert.True(store.GetFolderStats(folder).Vectors > 0));
+
+        // A single file can be cleared too.
+        store.ClearVectors([Path.Combine(neighbours[0], "note.txt")]);
+        Assert.Equal(["done", "done", "pending"], store.FilesUnder(neighbours).Select(f => f.State).Order());
+    }
+
+    [Fact]
+    public void DatabaseErrorsBehindEmptyStatisticsAreLoggedOnce()
+    {
+        var log = new List<string>();
+        using var store = new IndexStore(Path.Combine(_root, "db"));
+        store.Db.Execute("ALTER TABLE files RENAME TO lost_files");
+        try
+        {
+            LocalLog.Sink = log.Add;
+            for (int i = 0; i < 3; i++) Assert.Equal(0, store.GetFileCounts().TotalFiles);
+        }
+        finally { LocalLog.Sink = null; }
+
+        Assert.Contains("file counts", Assert.Single(log));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

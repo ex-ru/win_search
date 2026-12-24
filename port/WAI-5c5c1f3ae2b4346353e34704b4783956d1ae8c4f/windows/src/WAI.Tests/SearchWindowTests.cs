@@ -232,6 +232,40 @@ public sealed class SearchWindowTests
         });
     }
 
+    [Theory]
+    [InlineData("dark", "#FF242424", "#FFFFFFFF")]
+    [InlineData("light", "#FFF8F9FA", "#FF0F172A")]
+    public void Theme_colors_reach_the_window_and_its_search_box(string theme, string surface, string queryText)
+    {
+        using var fixture = new SearchFixture();
+        using var ui = new WindowDispatcher(fixture.Engine);
+
+        ui.Invoke(window =>
+        {
+            ((Settings)GetField(window, "_settings")).Theme = theme;
+            window.ApplyWidgetAppearance();
+
+            Assert.Equal(surface, Get<Border>(window, "Root").Background.ToString());
+            Assert.Equal(queryText, Get<WpfTextBox>(window, "Query").Foreground.ToString());
+        });
+    }
+
+    [Fact]
+    public void Dark_and_light_themes_define_the_same_colors()
+    {
+        using var fixture = new SearchFixture();
+        using var ui = new WindowDispatcher(fixture.Engine);
+
+        ui.Invoke(window =>
+        {
+            Assert.Equal(Keys("Dark"), Keys("Light"));
+            static string[] Keys(string theme) => new ResourceDictionary
+            {
+                Source = new Uri($"/WAIApp;component/Themes/{theme}.xaml", UriKind.Relative),
+            }.Keys.Cast<string>().Order(StringComparer.Ordinal).ToArray();
+        });
+    }
+
     private static void RaiseClearClick(MainWindow window)
     {
         var button = Get<WpfButton>(window, "ClearButton");

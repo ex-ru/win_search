@@ -130,7 +130,7 @@ public sealed class Database : IDisposable
                     Execute(depth == 0 ? "ROLLBACK" : "ROLLBACK TO " + savepoint);
                     if (depth != 0) Execute("RELEASE " + savepoint);
                 }
-                catch { }
+                catch (Exception error) { LocalLog.Error("database rollback", error); }
                 throw;
             }
             finally { _transactionDepth--; }
