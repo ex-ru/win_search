@@ -1,4 +1,4 @@
-# WAI for Windows 1.2.7 — User Guide
+# WAI for Windows 1.2.8 — User Guide
 
 WAI searches files in folders you choose. Describe what you remember, or search for exact words. Search and indexing run on your PC. The app downloads a model on first use and can check for updates if that setting is enabled; it does not send indexed file contents to a cloud search service.
 
@@ -22,7 +22,7 @@ WAI uses the selected model to create vectors. Model downloads are pinned to kno
 
 ## Advanced settings (optional)
 
-Open Settings from the tray to change the folders WAI watches, choose a model or CPU/Vulkan preference, enable code indexing for selected folders, toggle autostart with Windows (synchronized with Windows Task Manager `StartupApproved`), or change the hotkey. These options are not required for the default search workflow.
+Open Settings from the tray to change the folders WAI watches, choose a model or CPU/Vulkan preference, enable code indexing for selected folders, toggle autostart with Windows, or change the hotkey. If you turn autostart off in Task Manager, WAI leaves it off until you enable it again. These options are not required for the default search workflow.
 
 WAI indexes supported file types from selected folders. Image decoding and OCR depend on available Windows components and installed OCR languages. Audio and video support depends on the format and codec; bundled FFmpeg removes the need to install it separately. No claim is made that every format, language, or file is supported.
 
