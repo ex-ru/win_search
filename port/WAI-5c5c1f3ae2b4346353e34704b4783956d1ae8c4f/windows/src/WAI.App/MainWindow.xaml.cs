@@ -69,6 +69,7 @@ public partial class MainWindow : Window
     private List<ResultItemViewModel> _allHits = [];
     private List<ResultItemViewModel> _currentItems = [];
     private string _activeFilter = "all";
+    private bool _isDark = true; // MainWindow.xaml starts with Themes/Dark.xaml
     private bool _big;
     private int _searchGen; // only the newest background search may touch the list
     private PreviewWindow? _preview;
@@ -250,167 +251,29 @@ public partial class MainWindow : Window
     {
         try
         {
-            var bc = new BrushConverter();
-            if (isDark)
+            Resources.MergedDictionaries[0] = new ResourceDictionary
             {
-                Root.Background = (Brush)bc.ConvertFrom("#242424")!;
-                Root.BorderBrush = (Brush)bc.ConvertFrom("#444444")!;
-                Query.Background = (Brush)bc.ConvertFrom("#333333")!;
-                Query.Foreground = Brushes.White;
-                Query.CaretBrush = Brushes.White;
-                Status.Foreground = (Brush)bc.ConvertFrom("#888888")!;
+                Source = new Uri($"/WAIApp;component/Themes/{(isDark ? "Dark" : "Light")}.xaml", UriKind.Relative),
+            };
 
-                // Mascot & Logo
-                if (MascotBadge is not null)
-                {
-                    MascotBadge.Background = (Brush)bc.ConvertFrom("#1C384E")!;
-                    MascotBadge.BorderBrush = (Brush)bc.ConvertFrom("#256B9E")!;
-                }
-                if (MascotText is not null) MascotText.Foreground = (Brush)bc.ConvertFrom("#80D8FF")!;
-                if (MascotSubtitle is not null) MascotSubtitle.Foreground = (Brush)bc.ConvertFrom("#777777")!;
-
-                // Clear button
-                if (ClearButton is not null)
-                {
-                    ClearButton.Background = (Brush)bc.ConvertFrom("#444444")!;
-                    ClearButton.Foreground = (Brush)bc.ConvertFrom("#AAAAAA")!;
-                }
-
-                // Window Header buttons & Clear button use dynamic resource brushes
-                if (BtnPin is not null) { BtnPin.ClearValue(BackgroundProperty); BtnPin.ClearValue(ForegroundProperty); }
-                if (BtnMin is not null) { BtnMin.ClearValue(BackgroundProperty); BtnMin.ClearValue(ForegroundProperty); }
-                if (BtnClose is not null) { BtnClose.ClearValue(BackgroundProperty); BtnClose.ClearValue(ForegroundProperty); }
-                if (ClearButton is not null) { ClearButton.ClearValue(BackgroundProperty); ClearButton.ClearValue(ForegroundProperty); }
-
-                // Preview container & action buttons
-                if (PreviewImageBorder is not null) PreviewImageBorder.Background = (Brush)bc.ConvertFrom("#202020")!;
-                var actionBtnBg = (Brush)bc.ConvertFrom("#353535")!;
-                var actionBtnFg = Brushes.White;
-                var actionBtnBorder = (Brush)bc.ConvertFrom("#444444")!;
-                SetActionButtonStyle(BtnQuickLook, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnOpen, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnInExplorer, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnOpenWith, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnCopyPath, actionBtnBg, actionBtnFg, actionBtnBorder);
-
-                if (SemanticPill is not null)
-                {
-                    SemanticPill.Background = (Brush)bc.ConvertFrom("#15303E")!;
-                    SemanticPill.BorderBrush = (Brush)bc.ConvertFrom("#00BCD4")!;
-                }
-                if (SemanticPillText is not null) SemanticPillText.Foreground = (Brush)bc.ConvertFrom("#80DEEA")!;
-                if (SearchPrompt is not null) SearchPrompt.Foreground = (Brush)bc.ConvertFrom("#888888")!;
-
-                Resources["ResultTitleBrush"] = Brushes.White;
-                Resources["ResultDetailBrush"] = (Brush)bc.ConvertFrom("#AAAAAA")!;
-                Resources["ResultBodyBrush"] = (Brush)bc.ConvertFrom("#DDDDDD")!;
-                Resources["CardBackgroundBrush"] = (Brush)bc.ConvertFrom("#2C2C2C")!;
-                Resources["CardBorderBrush"] = (Brush)bc.ConvertFrom("#444444")!;
-                Resources["KeycapBackgroundBrush"] = (Brush)bc.ConvertFrom("#333333")!;
-                Resources["KeycapBorderBrush"] = (Brush)bc.ConvertFrom("#555555")!;
-                Resources["KeycapForegroundBrush"] = (Brush)bc.ConvertFrom("#DDDDDD")!;
-
-                Resources["FilterChipBackgroundBrush"] = (Brush)bc.ConvertFrom("#2A2A2A")!;
-                Resources["FilterChipBorderBrush"] = (Brush)bc.ConvertFrom("#3E3E3E")!;
-                Resources["FilterChipForegroundBrush"] = (Brush)bc.ConvertFrom("#BBBBBB")!;
-                Resources["FilterChipHoverBackgroundBrush"] = (Brush)bc.ConvertFrom("#383838")!;
-
-                Resources["HeaderButtonBackgroundBrush"] = (Brush)bc.ConvertFrom("#383838")!;
-                Resources["HeaderButtonForegroundBrush"] = Brushes.White;
-                Resources["HeaderButtonHoverBrush"] = (Brush)bc.ConvertFrom("#484848")!;
-
-                Resources["ClearButtonBackgroundBrush"] = (Brush)bc.ConvertFrom("#444444")!;
-                Resources["ClearButtonForegroundBrush"] = (Brush)bc.ConvertFrom("#AAAAAA")!;
-                Resources["ClearButtonHoverBrush"] = (Brush)bc.ConvertFrom("#5A5A5A")!;
-
-                Resources["ScrollThumbBrush"] = (Brush)bc.ConvertFrom("#444444")!;
-                Resources["ScrollThumbHoverBrush"] = (Brush)bc.ConvertFrom("#666666")!;
-            }
-            else
+            // Colors set by hand (the pin's highlight) give way to the theme again.
+            foreach (var button in new[] { BtnPin, BtnMin, BtnClose })
             {
-                Root.Background = (Brush)bc.ConvertFrom("#F8F9FA")!;
-                Root.BorderBrush = (Brush)bc.ConvertFrom("#D1D5DB")!;
-                Query.Background = (Brush)bc.ConvertFrom("#FFFFFF")!;
-                Query.Foreground = (Brush)bc.ConvertFrom("#0F172A")!;
-                Query.CaretBrush = (Brush)bc.ConvertFrom("#0F172A")!;
-                Status.Foreground = (Brush)bc.ConvertFrom("#475569")!;
-
-                // Mascot & Logo (light blue badge with dark accent)
-                if (MascotBadge is not null)
-                {
-                    MascotBadge.Background = (Brush)bc.ConvertFrom("#E0F2FE")!;
-                    MascotBadge.BorderBrush = (Brush)bc.ConvertFrom("#7DD3FC")!;
-                }
-                if (MascotText is not null) MascotText.Foreground = (Brush)bc.ConvertFrom("#0284C7")!;
-                if (MascotSubtitle is not null) MascotSubtitle.Foreground = (Brush)bc.ConvertFrom("#64748B")!;
-
-                // Window Header buttons & Clear button use dynamic resource brushes
-                if (BtnPin is not null) { BtnPin.ClearValue(BackgroundProperty); BtnPin.ClearValue(ForegroundProperty); }
-                if (BtnMin is not null) { BtnMin.ClearValue(BackgroundProperty); BtnMin.ClearValue(ForegroundProperty); }
-                if (BtnClose is not null) { BtnClose.ClearValue(BackgroundProperty); BtnClose.ClearValue(ForegroundProperty); }
-                if (ClearButton is not null) { ClearButton.ClearValue(BackgroundProperty); ClearButton.ClearValue(ForegroundProperty); }
-
-                // Preview container & action buttons
-                if (PreviewImageBorder is not null) PreviewImageBorder.Background = (Brush)bc.ConvertFrom("#F1F5F9")!;
-                var actionBtnBg = (Brush)bc.ConvertFrom("#F1F5F9")!;
-                var actionBtnFg = (Brush)bc.ConvertFrom("#0F172A")!;
-                var actionBtnBorder = (Brush)bc.ConvertFrom("#CBD5E1")!;
-                SetActionButtonStyle(BtnQuickLook, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnOpen, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnInExplorer, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnOpenWith, actionBtnBg, actionBtnFg, actionBtnBorder);
-                SetActionButtonStyle(BtnCopyPath, actionBtnBg, actionBtnFg, actionBtnBorder);
-
-                if (SemanticPill is not null)
-                {
-                    SemanticPill.Background = (Brush)bc.ConvertFrom("#E0F2FE")!;
-                    SemanticPill.BorderBrush = (Brush)bc.ConvertFrom("#38BDF8")!;
-                }
-                if (SemanticPillText is not null) SemanticPillText.Foreground = (Brush)bc.ConvertFrom("#0284C7")!;
-                if (SearchPrompt is not null) SearchPrompt.Foreground = (Brush)bc.ConvertFrom("#94A3B8")!;
-
-                Resources["ResultTitleBrush"] = (Brush)bc.ConvertFrom("#0F172A")!;
-                Resources["ResultDetailBrush"] = (Brush)bc.ConvertFrom("#475569")!;
-                Resources["ResultBodyBrush"] = (Brush)bc.ConvertFrom("#1E293B")!;
-                Resources["CardBackgroundBrush"] = (Brush)bc.ConvertFrom("#FFFFFF")!;
-                Resources["CardBorderBrush"] = (Brush)bc.ConvertFrom("#E2E8F0")!;
-                Resources["KeycapBackgroundBrush"] = (Brush)bc.ConvertFrom("#E2E8F0")!;
-                Resources["KeycapBorderBrush"] = (Brush)bc.ConvertFrom("#CBD5E1")!;
-                Resources["KeycapForegroundBrush"] = (Brush)bc.ConvertFrom("#1E293B")!;
-
-                Resources["FilterChipBackgroundBrush"] = (Brush)bc.ConvertFrom("#E2E8F0")!;
-                Resources["FilterChipBorderBrush"] = (Brush)bc.ConvertFrom("#CBD5E1")!;
-                Resources["FilterChipForegroundBrush"] = (Brush)bc.ConvertFrom("#334155")!;
-                Resources["FilterChipHoverBackgroundBrush"] = (Brush)bc.ConvertFrom("#F1F5F9")!;
-
-                Resources["HeaderButtonBackgroundBrush"] = (Brush)bc.ConvertFrom("#E2E8F0")!;
-                Resources["HeaderButtonForegroundBrush"] = (Brush)bc.ConvertFrom("#1E293B")!;
-                Resources["HeaderButtonHoverBrush"] = (Brush)bc.ConvertFrom("#CBD5E1")!;
-
-                Resources["ClearButtonBackgroundBrush"] = (Brush)bc.ConvertFrom("#E2E8F0")!;
-                Resources["ClearButtonForegroundBrush"] = (Brush)bc.ConvertFrom("#475569")!;
-                Resources["ClearButtonHoverBrush"] = (Brush)bc.ConvertFrom("#CBD5E1")!;
-
-                Resources["ScrollThumbBrush"] = (Brush)bc.ConvertFrom("#CBD5E1")!;
-                Resources["ScrollThumbHoverBrush"] = (Brush)bc.ConvertFrom("#94A3B8")!;
+                button.ClearValue(BackgroundProperty);
+                button.ClearValue(ForegroundProperty);
             }
 
+            // The theme is applied every time the window is shown; the results carry their
+            // own colors and need rebuilding only when it really changed.
+            if (_isDark == isDark) return;
+            _isDark = isDark;
             if (_allHits.Count > 0)
             {
-                _allHits = _allHits.Select(x => CreateItem(x.Hit)).ToList();
-                _currentItems = _allHits.ToList();
-                Results.ItemsSource = _currentItems;
+                _allHits = CreateItems(_allHits.Select(x => x.Hit).ToList());
+                ApplyCurrentFilter(Results.SelectedIndex);
             }
         }
-        catch { }
-    }
-
-    private static void SetActionButtonStyle(Button? btn, Brush bg, Brush fg, Brush border)
-    {
-        if (btn is null) return;
-        btn.Background = bg;
-        btn.Foreground = fg;
-        btn.BorderBrush = border;
+        catch (Exception ex) { ErrorLog.Write("theme: " + ex); }
     }
 
     private void FadeIn()
@@ -570,14 +433,15 @@ public partial class MainWindow : Window
         OpenSelected();
     }
 
-    private void ApplyCurrentFilter()
+    private void ApplyCurrentFilter(int selected = 0)
     {
         // The engine already filtered candidates before ranking and limiting.
         _currentItems = _allHits.ToList();
         Results.ItemsSource = _currentItems;
         if (GalleryResults != null) GalleryResults.ItemsSource = _currentItems;
-        Results.SelectedIndex = _currentItems.Count > 0 ? 0 : -1;
-        if (GalleryResults != null) GalleryResults.SelectedIndex = _currentItems.Count > 0 ? 0 : -1;
+        if (_currentItems.Count == 0) selected = -1;
+        Results.SelectedIndex = selected;
+        if (GalleryResults != null) GalleryResults.SelectedIndex = selected;
         ShowPreview();
         FollowPreview();
         if (_isGalleryMode)
@@ -667,8 +531,7 @@ public partial class MainWindow : Window
                     if (_closed || request.Generation != _searchGen || cancellation.IsCancellationRequested) continue;
                     if (lexical.Count > 0)
                     {
-                        double maxLex = lexical[0].Score > 1.0 ? lexical[0].Score : 1.0;
-                        _allHits = lexical.Select(h => CreateItem(h, maxLex)).ToList();
+                        _allHits = CreateItems(lexical);
                         ApplyCurrentFilter();
                         Status.Text = Loc.SearchResults(_allHits.Count, SearchLimit) + " · " + Loc.Searching;
                     }
@@ -677,8 +540,7 @@ public partial class MainWindow : Window
                         request.Kinds, cancellation.Token), cancellation.Token);
                     if (_closed || request.Generation != _searchGen || cancellation.IsCancellationRequested) continue;
                     SemanticPill.Visibility = Visibility.Collapsed;
-                    double maxScore = hits.Count > 0 && hits[0].Score > 1.0 ? hits[0].Score : 1.0;
-                    _allHits = hits.Select(h => CreateItem(h, maxScore)).ToList();
+                    _allHits = CreateItems(hits);
                     UpdateFilterCounts();
                     ApplyCurrentFilter();
                     Status.Text = Loc.SearchResults(_allHits.Count, SearchLimit)
@@ -702,78 +564,16 @@ public partial class MainWindow : Window
         finally { _searchPumpRunning = false; }
     }
 
-    private ResultItemViewModel CreateItem(Engine.Hit h, double maxScore = 1.0)
+    /// <summary>Percentages are relative to the best hit, which comes first.</summary>
+    private List<ResultItemViewModel> CreateItems(IReadOnlyList<Engine.Hit> hits)
     {
-        string ext = Path.GetExtension(h.Path).ToLowerInvariant();
-        string badgeText;
-        string bg;
-        string border;
-        string fg;
+        double maxScore = hits.Count > 0 && hits[0].Score > 1.0 ? hits[0].Score : 1.0;
+        return hits.Select(h => CreateItem(h, maxScore)).ToList();
+    }
 
-        if (h.Kind == "Pdf" || ext == ".pdf")
-        {
-            badgeText = "PDF";
-            bg = "#3D1818";
-            border = "#E53935";
-            fg = "#FF8A80";
-        }
-        else if (h.Kind == "Screenshot")
-        {
-            badgeText = Loc.IsRu ? "СКРИН" : "SCREEN";
-            bg = "#0D2E35";
-            border = "#00ACC1";
-            fg = "#80DEEA";
-        }
-        else if (h.Kind == "Image" || ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp" or ".tiff" or ".tif" or ".svg")
-        {
-            badgeText = "IMG";
-            bg = "#2A183D";
-            border = "#AB47BC";
-            fg = "#E1BEE7";
-        }
-        else if (h.Kind == "Code" || ext is ".cs" or ".js" or ".ts" or ".py" or ".cpp" or ".c" or ".h" or ".rs" or ".go" or ".java" or ".html" or ".css" or ".php" or ".sh" or ".ps1")
-        {
-            badgeText = "CODE";
-            bg = "#182E19";
-            border = "#43A047";
-            fg = "#A5D6A7";
-        }
-        else if (h.Kind == "Video" || ext is ".mp4" or ".mkv" or ".avi" or ".mov" or ".webm")
-        {
-            badgeText = Loc.IsRu ? "ВИДЕО" : "VIDEO";
-            bg = "#3D2714";
-            border = "#FB8C00";
-            fg = "#FFCC80";
-        }
-        else if (h.Kind == "Audio" || ext is ".mp3" or ".wav" or ".flac" or ".m4a" or ".ogg" or ".aac")
-        {
-            badgeText = Loc.IsRu ? "АУДИО" : "AUDIO";
-            bg = "#3A162B";
-            border = "#E91E63";
-            fg = "#F48FB1";
-        }
-        else if (ext is ".txt" or ".md" or ".markdown" or ".log" or ".csv" or ".tsv" or ".json" or ".yaml" or ".yml" or ".ini")
-        {
-            badgeText = "TXT";
-            bg = "#1A2E26";
-            border = "#26A69A";
-            fg = "#80CBC4";
-        }
-        else
-        {
-            badgeText = "DOC";
-            bg = "#0D243D";
-            border = "#1E88E5";
-            fg = "#90CAF9";
-        }
-
-        var bc = new BrushConverter();
-        var bgBrush = (SolidColorBrush)(bc.ConvertFrom(bg) ?? Brushes.DarkGray);
-        var borderBrush = (SolidColorBrush)(bc.ConvertFrom(border) ?? Brushes.Gray);
-        var fgBrush = (SolidColorBrush)(bc.ConvertFrom(fg) ?? Brushes.White);
-        bgBrush.Freeze();
-        borderBrush.Freeze();
-        fgBrush.Freeze();
+    private ResultItemViewModel CreateItem(Engine.Hit h, double maxScore)
+    {
+        var badge = FileBadge.For(h.Kind, Path.GetExtension(h.Path).ToLowerInvariant());
 
         double normalizedScore = maxScore > 1.0 ? (h.Score / maxScore) : h.Score;
         int scorePct = Math.Clamp((int)Math.Round(normalizedScore * 100), 1, 99);
@@ -782,10 +582,9 @@ public partial class MainWindow : Window
             ? $"Точность совпадения: {scorePct}% (score: {h.Score:F3})"
             : $"Match relevance: {scorePct}% (score: {h.Score:F3})";
 
-        bool isDark = ThemeManager.IsDark(_settings.Theme);
         string relBgHex;
         string relFgHex;
-        if (isDark)
+        if (_isDark)
         {
             relBgHex = scorePct >= 75 ? "#1B3D2F" : (scorePct >= 50 ? "#1C3B4E" : "#2D3748");
             relFgHex = scorePct >= 75 ? "#4ADE80" : (scorePct >= 50 ? "#67E8F9" : "#94A3B8");
@@ -796,6 +595,7 @@ public partial class MainWindow : Window
             relFgHex = scorePct >= 75 ? "#15803D" : (scorePct >= 50 ? "#0369A1" : "#475569");
         }
 
+        var bc = new BrushConverter();
         var relBgBrush = (SolidColorBrush)(bc.ConvertFrom(relBgHex) ?? Brushes.DarkSlateGray);
         var relFgBrush = (SolidColorBrush)(bc.ConvertFrom(relFgHex) ?? Brushes.LightGray);
         relBgBrush.Freeze();
@@ -806,10 +606,10 @@ public partial class MainWindow : Window
             Hit = h,
             Title = Short(h.Path, 100) + (h.Where.Length > 0 ? "  " + h.Where : ""),
             Detail = h.Kind + (h.Excerpt is null ? "" : " — " + EncodingHelper.FixMojibake(h.Excerpt)),
-            BadgeText = badgeText,
-            BadgeBackground = bgBrush,
-            BadgeBorder = borderBrush,
-            BadgeForeground = fgBrush,
+            BadgeText = badge.Text,
+            BadgeBackground = badge.Background,
+            BadgeBorder = badge.Border,
+            BadgeForeground = badge.Foreground,
             RelevancePercent = relPercent,
             RelevanceTooltip = relTooltip,
             RelevanceBackground = relBgBrush,
@@ -1000,29 +800,6 @@ public partial class MainWindow : Window
         });
     }
 
-    internal static string FindPdfium()
-    {
-        string p1 = Path.Combine(AppContext.BaseDirectory, "pdfium.dll");
-        if (File.Exists(p1)) return p1;
-        string p2 = Path.Combine(AppContext.BaseDirectory, "native", "x64", "pdfium.dll");
-        if (File.Exists(p2)) return p2;
-        string p2b = Path.Combine(AppContext.BaseDirectory, "runtimes", "win-x64", "native", "pdfium.dll");
-        if (File.Exists(p2b)) return p2b;
-
-        // Traverse upwards looking for native\x64\pdfium.dll in dev / build trees
-        string dir = AppContext.BaseDirectory;
-        while (!string.IsNullOrEmpty(dir))
-        {
-            string candidate = Path.Combine(dir, "native", "x64", "pdfium.dll");
-            if (File.Exists(candidate)) return candidate;
-            string? parent = Path.GetDirectoryName(dir);
-            if (parent == dir || string.IsNullOrEmpty(parent)) break;
-            dir = parent;
-        }
-
-        return p1;
-    }
-
     private readonly List<PreviewWindow> _openPreviews = [];
 
     /// <summary>Space: show the selected file itself, or hide it again. Multi-select (Ctrl+Click) opens multiple preview windows. Shift+Space opens a new standalone preview window.</summary>
@@ -1038,7 +815,7 @@ public partial class MainWindow : Window
                 {
                     if (obj is ResultItemViewModel item)
                     {
-                        var cascadeWin = new PreviewWindow(FindPdfium(), OpenSelected, (delta) => NavigateSelection(delta));
+                        var cascadeWin = new PreviewWindow(NativeTools.PreviewPdfium(), OpenSelected, (delta) => NavigateSelection(delta));
                         _openPreviews.Add(cascadeWin);
                         cascadeWin.Closed += (_, _) => _openPreviews.Remove(cascadeWin);
                         cascadeWin.ShowHit(item.Hit, Query.Text);
@@ -1073,7 +850,7 @@ public partial class MainWindow : Window
             }
 
             // Otherwise, open a new preview window
-            var win = new PreviewWindow(FindPdfium(), OpenSelected, (delta) => NavigateSelection(delta));
+            var win = new PreviewWindow(NativeTools.PreviewPdfium(), OpenSelected, (delta) => NavigateSelection(delta));
             _openPreviews.Add(win);
             _preview = win;
             win.Closed += (_, _) =>

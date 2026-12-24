@@ -16,12 +16,16 @@ public sealed class McpServer : IDisposable
 {
     public const string ProtocolVersion = "2024-11-05";
     public const string ServerName = "wai-mcp";
-    public const string ServerVersion = "1.0.5";
+    /// <summary>The app's version, set in Directory.Build.props.</summary>
+    public static readonly string ServerVersion = typeof(McpServer).Assembly.GetName().Version!.ToString(3);
 
     private readonly TextReader _input;
     private readonly TextWriter _output;
     private readonly string _indexDir;
     private readonly Func<string, bool, IReadOnlyList<float>?>? _queryEmbedder;
+    private readonly string _mainFile;
+    private readonly string _codeFile;
+    private readonly IReadOnlyList<string>? _folders;
     private readonly object _lock = new();
     private bool _disposed;
 
@@ -32,12 +36,19 @@ public sealed class McpServer : IDisposable
         WriteIndented = false
     };
 
+    /// <param name="model">Model whose index is served; null means the default one.</param>
+    /// <param name="folders">Folders the user chose; null means everything in the index.</param>
     public McpServer(
         TextReader input,
         TextWriter output,
         string indexDir,
-        Func<string, bool, IReadOnlyList<float>?>? queryEmbedder = null)
+        Func<string, bool, IReadOnlyList<float>?>? queryEmbedder = null,
+        string? model = null,
+        IReadOnlyList<string>? folders = null)
     {
+        _mainFile = IndexStore.MainFileFor(model ?? ModelCatalog.DefaultModelId);
+        _codeFile = IndexStore.CodeFileFor(model ?? ModelCatalog.DefaultModelId);
+        _folders = folders;
         _input = input;
         _output = output;
         _indexDir = indexDir;
@@ -165,7 +176,7 @@ public sealed class McpServer : IDisposable
             new
             {
                 name = "read_document_content",
-                description = "Safely reads the text content or code snippet of a local file strictly in Read-Only mode.",
+                description = "Safely reads the text content or code snippet of an indexed file strictly in Read-Only mode. Files outside the index are refused.",
                 inputSchema = new
                 {
                     type = "object",
@@ -270,8 +281,8 @@ public sealed class McpServer : IDisposable
             kinds = new HashSet<FileKind> { FileKindStrings.Parse(kindFilter) };
         }
 
-        string mainDb = Path.Combine(_indexDir, IndexStore.MainFile);
-        string codeDb = Path.Combine(_indexDir, IndexStore.CodeFile);
+        string mainDb = Path.Combine(_indexDir, _mainFile);
+        string codeDb = Path.Combine(_indexDir, _codeFile);
 
         bool isCodeQuery = CodeQuery.TextOf(query) is not null || kindFilter is "code";
         string targetDb = isCodeQuery && File.Exists(codeDb) ? codeDb : mainDb;
@@ -284,7 +295,7 @@ public sealed class McpServer : IDisposable
 
         try
         {
-            using var store = new IndexStore(_indexDir, Path.GetFileName(targetDb));
+            using var store = Open(Path.GetFileName(targetDb));
             using var searcher = new Searcher(store, loadVectors: false);
 
             string searchQuery = isCodeQuery ? (CodeQuery.TextOf(query) ?? query) : query;
@@ -292,12 +303,12 @@ public sealed class McpServer : IDisposable
 
             var hits = searcher.Search(searchQuery, vec, kinds, limit: limit);
 
-            if (hits.Count == 0 && !isCodeQuery && File.Exists(codeDb))
+            if (hits.Count == 0 && !isCodeQuery && kinds is null && File.Exists(codeDb))
             {
                 // Fallback to code search if main index returned 0 hits
-                using var codeStore = new IndexStore(_indexDir, IndexStore.CodeFile);
+                using var codeStore = Open(_codeFile);
                 using var codeSearcher = new Searcher(codeStore, loadVectors: false);
-                hits = codeSearcher.Search(searchQuery, vec, limit: limit);
+                hits = codeSearcher.Search(searchQuery, _queryEmbedder?.Invoke(searchQuery, true), limit: limit);
             }
 
             if (hits.Count == 0)
@@ -358,6 +369,9 @@ public sealed class McpServer : IDisposable
             return;
         }
 
+        // Before touching the disk: an AI client may only open what the user chose to index.
+        if (!TryFindIndexed(id, path, out var indexed)) return;
+
         if (!File.Exists(path))
         {
             SendToolError(id, $"File not found: '{path}'");
@@ -374,15 +388,14 @@ public sealed class McpServer : IDisposable
 
         string ext = Path.GetExtension(path).ToLowerInvariant();
 
-        // PDF Handling: if PDF, try reading indexed text segments or raw note
+        // PDF: only the text extracted into the index; its raw bytes are of no use to a reader
         if (ext == ".pdf")
         {
-            string pdfText = ReadIndexedPdfText(path, maxLines);
-            if (!string.IsNullOrEmpty(pdfText))
-            {
-                SendToolResult(id, $"### Document: {Path.GetFileName(path)} (PDF extracted text)\n\n{pdfText}");
-                return;
-            }
+            string pdfText = ReadIndexedPdfText(indexed, maxLines);
+            SendToolResult(id, string.IsNullOrEmpty(pdfText)
+                ? $"File '{Path.GetFileName(path)}' has no extracted text in the index yet."
+                : $"### Document: {Path.GetFileName(path)} (PDF extracted text)\n\n{pdfText}");
+            return;
         }
 
         // Binary files check (executables, audio, raw video)
@@ -423,42 +436,61 @@ public sealed class McpServer : IDisposable
         }
     }
 
-    private string ReadIndexedPdfText(string path, int maxLines)
+    private readonly record struct IndexedFile(string IndexFile, long Id, string Kind, string State, int Segments);
+
+    private IndexStore Open(string file) => new(_indexDir, file) { Scope = _folders?.ToList() };
+
+    /// <summary>Finds a file in the active indexes within the chosen folders; answers the client itself when there is none.</summary>
+    private bool TryFindIndexed(JsonElement? id, string path, out IndexedFile found)
     {
+        found = default;
         try
         {
-            string mainDb = Path.Combine(_indexDir, IndexStore.MainFile);
-            if (!File.Exists(mainDb)) return "";
-
-            using var store = new IndexStore(_indexDir);
-            var segments = new List<string>();
-
-            store.Db.Query(
-                "SELECT s.loc, s.excerpt, fts.body " +
-                "FROM files f " +
-                "JOIN segments s ON s.file = f.id " +
-                "LEFT JOIN segments_fts fts ON fts.rowid = s.id " +
-                "WHERE f.path = ? ORDER BY s.loc ASC LIMIT ?",
-                new[] { SqlValue.Text(path), SqlValue.Int(maxLines) },
-                r =>
-                {
-                    double? loc = r.IsDBNull(0) ? null : r.GetDouble(0);
-                    string? excerpt = r.NullableText(1);
-                    string? body = r.NullableText(2);
-                    string text = !string.IsNullOrWhiteSpace(body) ? body : (excerpt ?? "");
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        string header = loc is not null ? $"[Page {loc}]: " : "";
-                        segments.Add(header + text.Trim());
-                    }
-                });
-
-            return string.Join("\n\n", segments);
+            foreach (string file in new[] { _mainFile, _codeFile })
+            {
+                if (!File.Exists(Path.Combine(_indexDir, file))) continue;
+                using var store = Open(file);
+                var scope = store.ScopeSnapshot;
+                IndexedFile? row = null;
+                store.Db.Query(
+                    "SELECT id, kind, state, (SELECT COUNT(*) FROM segments s WHERE s.file = files.id AND s.kind != 'name') " +
+                    "FROM files WHERE path COLLATE WAI_PATH = ?" + scope.Sql(),
+                    new[] { SqlValue.Text(IndexStore.NormalizePath(path)) }.Concat(scope.Values).ToArray(),
+                    r => row = new IndexedFile(file, r.GetInt64(0), r.NullableText(1) ?? "Unknown",
+                        r.NullableText(2) ?? "Unknown", (int)r.GetInt64(3)));
+                if (row is null) continue;
+                found = row.Value;
+                return true;
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            return "";
+            SendToolError(id, $"Index lookup failed: {ex.Message}");
+            return false;
         }
+
+        SendToolError(id, $"Access denied: '{path}' is not in the WAI index. Only indexed files in the chosen folders can be opened.");
+        return false;
+    }
+
+    private string ReadIndexedPdfText(IndexedFile file, int maxSegments)
+    {
+        using var store = Open(file.IndexFile);
+        var segments = new List<string>();
+        store.Db.Query(
+            "SELECT s.loc, s.excerpt, fts.body, fts.original " +
+            "FROM segments s LEFT JOIN fts ON fts.rowid = s.id " +
+            "WHERE s.file = ? AND s.kind != 'name' ORDER BY s.loc ASC LIMIT ?",
+            new[] { SqlValue.Int(file.Id), SqlValue.Int(maxSegments) },
+            r =>
+            {
+                double? loc = r.IsDBNull(0) ? null : r.GetDouble(0);
+                string? text = new[] { r.NullableText(3), r.NullableText(2), r.NullableText(1) }
+                    .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t));
+                if (text is not null)
+                    segments.Add((loc is not null ? $"[Page {loc}]: " : "") + text.Trim());
+            });
+        return string.Join("\n\n", segments);
     }
 
     private void ExecuteGetDocInfo(JsonElement? id, JsonElement args)
@@ -474,34 +506,10 @@ public sealed class McpServer : IDisposable
         }
 
         path = Path.GetFullPath(path);
+        if (!TryFindIndexed(id, path, out var indexed)) return;
         bool exists = File.Exists(path);
         long size = exists ? new FileInfo(path).Length : 0;
         DateTime mtime = exists ? File.GetLastWriteTime(path) : DateTime.MinValue;
-
-        int segmentsCount = 0;
-        string kind = "Unknown";
-        string state = exists ? "on-disk" : "missing";
-
-        string mainDb = Path.Combine(_indexDir, IndexStore.MainFile);
-        if (File.Exists(mainDb))
-        {
-            try
-            {
-                using var store = new IndexStore(_indexDir);
-                store.Db.Query(
-                    "SELECT f.kind, f.state, COUNT(s.id) " +
-                    "FROM files f LEFT JOIN segments s ON s.file = f.id " +
-                    "WHERE f.path = ? GROUP BY f.id",
-                    new[] { SqlValue.Text(path) },
-                    r =>
-                    {
-                        kind = r.NullableText(0) ?? kind;
-                        state = r.NullableText(1) ?? state;
-                        segmentsCount = (int)r.GetInt64(2);
-                    });
-            }
-            catch { }
-        }
 
         var sb = new StringBuilder();
         sb.AppendLine($"### Metadata: {Path.GetFileName(path)}");
@@ -509,17 +517,17 @@ public sealed class McpServer : IDisposable
         sb.AppendLine($"- **Status on disk:** {(exists ? "Exists" : "Not Found")}");
         sb.AppendLine($"- **Size:** {size:N0} bytes");
         sb.AppendLine($"- **Modified:** {mtime:yyyy-MM-dd HH:mm:ss}");
-        sb.AppendLine($"- **Indexed Kind:** {kind}");
-        sb.AppendLine($"- **Indexed State:** {state}");
-        sb.AppendLine($"- **Indexed Segments:** {segmentsCount}");
+        sb.AppendLine($"- **Indexed Kind:** {indexed.Kind}");
+        sb.AppendLine($"- **Indexed State:** {indexed.State}");
+        sb.AppendLine($"- **Indexed Segments:** {indexed.Segments}");
 
         SendToolResult(id, sb.ToString().TrimEnd());
     }
 
     private void ExecuteGetStatus(JsonElement? id)
     {
-        string mainDb = Path.Combine(_indexDir, IndexStore.MainFile);
-        string codeDb = Path.Combine(_indexDir, IndexStore.CodeFile);
+        string mainDb = Path.Combine(_indexDir, _mainFile);
+        string codeDb = Path.Combine(_indexDir, _codeFile);
 
         bool mainExists = File.Exists(mainDb);
         bool codeExists = File.Exists(codeDb);
@@ -531,25 +539,25 @@ public sealed class McpServer : IDisposable
         {
             try
             {
-                using var store = new IndexStore(_indexDir);
+                using var store = Open(_mainFile);
                 var c = store.Counts();
                 mainSegments = c.Segments;
                 mainVectors = c.Vectors;
                 vectorSource = store.Meta("vector_source") ?? "Words-only (EmbeddingGemma not loaded)";
             }
-            catch { }
+            catch (Exception ex) { LocalLog.Error("index status", ex); }
         }
 
         if (codeExists)
         {
             try
             {
-                using var store = new IndexStore(_indexDir, IndexStore.CodeFile);
+                using var store = Open(_codeFile);
                 var c = store.Counts();
                 codeSegments = c.Segments;
                 codeVectors = c.Vectors;
             }
-            catch { }
+            catch (Exception ex) { LocalLog.Error("code index status", ex); }
         }
 
         var sb = new StringBuilder();

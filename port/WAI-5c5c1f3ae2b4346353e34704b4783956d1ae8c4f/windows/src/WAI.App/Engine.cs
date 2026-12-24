@@ -169,8 +169,20 @@ public sealed class Engine : IDisposable
             ModelFiles.EnsureModelAsync(definition, ModelFiles.InstalledDirectory, null, ct).GetAwaiter().GetResult();
         lock (_searchGate) OpenStores();
         Say(changes is null ? "Проверка выбранных папок…" : "Обновление изменённых файлов…");
-        int failures = IndexOne(_store!, new IndexOptions(), configuration, changes, ct);
-        if (configuration.Code) failures += IndexOne(_codeStore!, new IndexOptions { Code = true }, configuration, changes, ct);
+        int failures;
+        try
+        {
+            failures = IndexOne(_store!, new IndexOptions(), configuration, changes, ct);
+            if (configuration.Code) failures += IndexOne(_codeStore!, new IndexOptions { Code = true }, configuration, changes, ct);
+        }
+        catch (WorkerError ex) when (ex.Failure == WorkerError.Kind.NotStarted)
+        {
+            ct.ThrowIfCancellationRequested();
+            ErrorLog.Write("index: " + ex.Message);
+            RefreshSearchers();
+            Say("Не удалось запустить модуль модели. Файлы остались в очереди, поиск по словам работает. Подробности в журнале.");
+            return;
+        }
         ct.ThrowIfCancellationRequested();
         RefreshSearchers();
         Say(failures == 0 ? "Готово к поиску" : $"Готово к поиску. Не удалось прочитать файлов: {failures}. Подробности в журнале.");
@@ -180,14 +192,14 @@ public sealed class Engine : IDisposable
     private int IndexOne(IndexStore store, IndexOptions options, Configuration configuration, string[]? changes, CancellationToken ct)
     {
         var extractor = new DefaultExtractor(options, new WicImageDecoder(), new CompositeOcrEngine(),
-            new PdfiumEngine(ExeNextTo("pdfium.dll")), FindFFmpeg(), null, ct);
+            new PdfiumEngine(NativeTools.BundledPdfium), NativeTools.FFmpeg(), null, ct);
         using var indexer = new Indexer(store, options, new Crawler(), () => MakeEmbedder(configuration, ct), extractor);
         indexer.ResetOnModelChange = (_, _) => DropQueryWorker();
         indexer.WorkerCount = 1;
         indexer.PrepareDegree = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
         indexer.BatchYieldMs = 25;
         var sync = changes is null ? indexer.Sync(configuration.Folders, ct) : indexer.SyncChanges(configuration.Folders, changes, ct);
-        int recovered = File.Exists(ExeNextTo("pdfium.dll")) ? store.RetryMissingPdfiumFailures() : 0;
+        int recovered = File.Exists(NativeTools.BundledPdfium) ? store.RetryMissingPdfiumFailures() : 0;
         Say($"Ожидают обработки: {sync.Queued.Count + recovered}");
         int failures = 0;
         var refresh = System.Diagnostics.Stopwatch.StartNew();
@@ -289,7 +301,7 @@ public sealed class Engine : IDisposable
                 }, (0, 0));
                 if (!_disposed) _cachedProgress = progress;
             }
-            catch { }
+            catch (Exception ex) { if (!_disposed) LocalLog.Error("index progress", ex); }
             finally
             {
                 Interlocked.Exchange(ref _refreshingProgress, 0);
@@ -339,15 +351,18 @@ public sealed class Engine : IDisposable
     public FolderVectorStats? GetTotalStats() => ReadStores<FolderVectorStats?>(() => _store!.GetTotalStats(), null);
     public long GetDatabaseFileSize() => IndexStore.SizeOf(Path.Combine(Settings.IndexDir, GetMainIndexFileName()));
 
-    public void ResetIndex(IReadOnlyList<string>? roots = null)
+    /// <returns>False when the index could not be cleared; the reason is in the log.</returns>
+    public bool ResetIndex(IReadOnlyList<string>? roots = null)
     {
         lock (_controlGate)
         {
-            if (_disposed) return;
+            if (_disposed) return false;
+            bool cleared = false;
             StopIndexing(); DropQueryWorker();
             try
             {
                 lock (_searchGate) { OpenStores(); _store?.ClearVectors(roots); _codeStore?.ClearVectors(roots); RefreshSearchers(); }
+                cleared = true;
                 Say("Индекс очищен. Подготовка к повторной обработке…");
             }
             catch (Exception ex) { ErrorLog.Write("ResetIndex: " + ex); Say("Не удалось очистить индекс: " + FirstLine(ex.Message)); }
@@ -355,6 +370,7 @@ public sealed class Engine : IDisposable
             _cachedProgress = (0, 0);
             RefreshProgressCache();
             RequestIndex();
+            return cleared;
         }
     }
 
@@ -366,8 +382,8 @@ public sealed class Engine : IDisposable
         return (report.Candidates.Count, estimate.Seconds, estimate.Files);
     }
 
-    public string GetMainIndexFileName(string? model = null) => (model ?? _configuration.Model) is "gemma2" ? IndexStore.MainFile : $"index_{model ?? _configuration.Model}.db";
-    public string GetCodeIndexFileName(string? model = null) => (model ?? _configuration.Model) is "gemma2" ? IndexStore.CodeFile : $"code_{model ?? _configuration.Model}.db";
+    public string GetMainIndexFileName(string? model = null) => IndexStore.MainFileFor(model ?? _configuration.Model);
+    public string GetCodeIndexFileName(string? model = null) => IndexStore.CodeFileFor(model ?? _configuration.Model);
 
     // Caller holds _searchGate; stores are switched only after the index loop stopped.
     private void OpenStores()
@@ -479,13 +495,6 @@ public sealed class Engine : IDisposable
     }
 
     private static string ExeNextTo(string name) => Path.Combine(AppContext.BaseDirectory, name);
-    private static FFmpegPaths FindFFmpeg()
-    {
-        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WAI", "tools", "ffmpeg");
-        string dir = Environment.GetEnvironmentVariable("WAI_FFMPEG") is { Length: > 0 } configured ? configured :
-            File.Exists(ExeNextTo("ffmpeg.exe")) ? AppContext.BaseDirectory : local;
-        return new FFmpegPaths(Path.Combine(dir, "ffmpeg.exe"), Path.Combine(dir, "ffprobe.exe"));
-    }
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct SystemPowerStatus
@@ -573,78 +582,6 @@ public sealed class Engine : IDisposable
                 _store?.Dispose(); _store = null; _codeStore?.Dispose(); _codeStore = null;
             }
             _queryCancellation.Dispose(); _shutdown.Dispose();
-        }
-    }
-}
-
-// Debounce restarts on every event. Rename includes both names; overflow forces reconciliation.
-public sealed class FileSystemWatcherRunner : IDisposable
-{
-    private readonly List<FileSystemWatcher> _watchers = [];
-    private readonly System.Timers.Timer _debounce;
-    private readonly Action<IReadOnlyCollection<string>?> _onCalm;
-    private readonly object _gate = new();
-    private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
-    private bool _fullScan, _disposed;
-
-    public FileSystemWatcherRunner(Settings settings, Action onCalm) : this(settings, _ => onCalm()) { }
-    public FileSystemWatcherRunner(Settings settings, Action<IReadOnlyCollection<string>?> onCalm, double debounceMilliseconds = 15000)
-    {
-        _onCalm = onCalm;
-        _debounce = new System.Timers.Timer(debounceMilliseconds) { AutoReset = false };
-        _debounce.Elapsed += (_, _) => Flush();
-        foreach (string folder in settings.Folders.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            if (!Directory.Exists(folder)) continue;
-            try
-            {
-                var watcher = new FileSystemWatcher(folder) {
-                    IncludeSubdirectories = true, InternalBufferSize = 64 * 1024,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.DirectoryName | NotifyFilters.Size
-                };
-                watcher.Changed += (_, e) => Queue(e.FullPath);
-                watcher.Created += (_, e) => Queue(e.FullPath);
-                watcher.Deleted += (_, e) => Queue(e.FullPath);
-                watcher.Renamed += (_, e) => { Queue(e.OldFullPath); Queue(e.FullPath); };
-                watcher.Error += (_, _) => Queue(null);
-                watcher.EnableRaisingEvents = true;
-                _watchers.Add(watcher);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-            { ErrorLog.Write("watch folder: " + ex.Message); Queue(null); }
-        }
-    }
-
-    private void Queue(string? path)
-    {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            // Missing paths can be deleted/renamed directories, even if their names end in .tmp.
-            if (path is not null && File.Exists(path) && Rules.IsTemporaryOrLockFile(Path.GetFileName(path))) return;
-            if (path is null || _paths.Count >= 10000) { _fullScan = true; _paths.Clear(); }
-            else if (!_fullScan) _paths.Add(path);
-            _debounce.Stop(); _debounce.Start();
-        }
-    }
-    private void Flush()
-    {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            var paths = _fullScan ? null : _paths.ToArray();
-            _fullScan = false; _paths.Clear();
-            _onCalm(paths);
-        }
-    }
-    public void Dispose()
-    {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            _debounce.Stop(); _debounce.Dispose();
-            foreach (var watcher in _watchers) watcher.Dispose();
         }
     }
 }

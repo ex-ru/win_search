@@ -13,11 +13,13 @@ public sealed class TesseractOcrEngine : IOcrEngine
 {
     private readonly string? _tesseractExe;
     private readonly string? _tessdataDir;
+    private readonly TimeSpan _limit;
 
     public bool ReadsArabic => false;
 
-    public TesseractOcrEngine(string? customTesseractExe = null, string? customTessdataDir = null)
+    public TesseractOcrEngine(string? customTesseractExe = null, string? customTessdataDir = null, TimeSpan? limit = null)
     {
+        _limit = limit ?? TimeSpan.FromSeconds(10);
         _tessdataDir = customTessdataDir ?? FindTessdataDir();
         _tesseractExe = customTesseractExe ?? FindTesseractExe();
     }
@@ -27,42 +29,24 @@ public sealed class TesseractOcrEngine : IOcrEngine
         if (string.IsNullOrEmpty(_tesseractExe) || !File.Exists(_tesseractExe) || !File.Exists(imagePath))
             return string.Empty;
 
+        string tempOutBase = Path.Combine(Path.GetTempPath(), "tess_" + Guid.NewGuid().ToString("N"));
+        string txtPath = tempOutBase + ".txt";
         try
         {
-            string tempOutBase = Path.Combine(Path.GetTempPath(), "tess_" + Guid.NewGuid().ToString("N"));
-            var psi = new ProcessStartInfo
-            {
-                FileName = _tesseractExe,
-                Arguments = $"\"{imagePath}\" \"{tempOutBase}\" -l rus+eng --oem 1",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-
+            var psi = new ProcessStartInfo(_tesseractExe, $"\"{imagePath}\" \"{tempOutBase}\" -l rus+eng --oem 1");
             if (!string.IsNullOrEmpty(_tessdataDir) && Directory.Exists(_tessdataDir))
-            {
                 psi.EnvironmentVariables["TESSDATA_PREFIX"] = _tessdataDir;
-            }
 
-            using var process = Process.Start(psi);
-            if (process is null) return string.Empty;
-            JobObjectManager.AssignProcess(process, isBackground: true);
-
-            process.WaitForExit(10000); // 10s timeout
-            string txtPath = tempOutBase + ".txt";
-            if (File.Exists(txtPath))
-            {
-                string text = File.ReadAllText(txtPath);
-                try { File.Delete(txtPath); } catch { }
-                return text.Trim();
-            }
-
-            return string.Empty;
+            var result = ChildProcess.Run(psi, _limit, process => JobObjectManager.AssignProcess(process, isBackground: true));
+            return result is not null && File.Exists(txtPath) ? File.ReadAllText(txtPath).Trim() : string.Empty;
         }
         catch
         {
             return string.Empty;
+        }
+        finally
+        {
+            try { File.Delete(txtPath); } catch { }
         }
     }
 

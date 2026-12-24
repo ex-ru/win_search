@@ -58,12 +58,14 @@ public sealed class WorkerError : System.Exception
         NotFound,
         Failed,
         Died,
+        /// <summary>The helper never became ready, so no file is to blame.</summary>
+        NotStarted,
     }
 
     public Kind Failure { get; }
 
-    private WorkerError(Kind kind, string message)
-        : base(message)
+    private WorkerError(Kind kind, string message, System.Exception? cause = null)
+        : base(message, cause)
     {
         Failure = kind;
     }
@@ -73,6 +75,8 @@ public sealed class WorkerError : System.Exception
     public static WorkerError Failed(string why) => new(Kind.Failed, $"worker error: {why}");
 
     public static WorkerError Died(string why) => new(Kind.Died, $"worker stopped: {why}");
+
+    public static WorkerError NotStarted(WorkerError cause) => new(Kind.NotStarted, $"worker did not start: {cause.Message}", cause);
 }
 
 /// <summary>

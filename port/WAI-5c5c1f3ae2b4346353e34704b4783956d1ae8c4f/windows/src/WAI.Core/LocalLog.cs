@@ -6,6 +6,24 @@ namespace WAI.Core;
 public static class LocalLog
 {
     private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, (string Text, long At)> Reported = new();
+
+    /// <summary>Where <see cref="Error"/> goes: the app's journal, or the command line's stderr.</summary>
+    public static Action<string>? Sink { get; set; }
+
+    /// <summary>Records a database or indexing error the caller recovers from. The same error
+    /// in the same place is repeated at most every ten minutes: some callers poll.</summary>
+    public static void Error(string context, Exception error)
+    {
+        if (Sink is not { } sink || error is OperationCanceledException) return;
+        string text = $"{context}: {error.GetType().Name} - {error.Message}";
+        long now = Environment.TickCount64;
+        if (Reported.TryGetValue(context, out var last) && last.Text == text && now - last.At < 600_000) return;
+        Reported[context] = (text, now);
+        try { sink(text); }
+        catch (Exception) { } // logging never interrupts the search
+    }
+
     public static void Write(string path, string message, long maxBytes = 2 * 1024 * 1024)
     {
         try

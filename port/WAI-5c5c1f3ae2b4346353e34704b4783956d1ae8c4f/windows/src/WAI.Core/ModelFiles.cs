@@ -56,7 +56,7 @@ public static class ModelFiles
                 : Path.Combine(home, "hub");
         }
         return Path.Combine(hub,
-            "models--" + Repository.Replace('/', '-'), "snapshots", Revision);
+            "models--" + Repository.Replace("/", "--"), "snapshots", Revision);
     }
 
     /// <summary><paramref name="file"/> in the Hugging Face cache, when it's there at

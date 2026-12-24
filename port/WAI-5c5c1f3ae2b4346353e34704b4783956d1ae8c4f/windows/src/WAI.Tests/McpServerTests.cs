@@ -49,6 +49,7 @@ public sealed class McpServerTests : IDisposable
         var result = root.GetProperty("result");
         Assert.Equal(McpServer.ProtocolVersion, result.GetProperty("protocolVersion").GetString());
         Assert.Equal(McpServer.ServerName, result.GetProperty("serverInfo").GetProperty("name").GetString());
+        Assert.Equal(WAI.App.AppConstants.Version, result.GetProperty("serverInfo").GetProperty("version").GetString());
         Assert.True(result.GetProperty("capabilities").TryGetProperty("tools", out _));
     }
 
@@ -147,6 +148,8 @@ public sealed class McpServerTests : IDisposable
             "database:",
             "  name: testdb"
         });
+        using (var store = new IndexStore(_indexDir))
+            store.Insert(new CrawlCandidate(sampleFile, 100, 1, FileKind.Doc));
 
         string req = $$"""
         {
@@ -252,5 +255,82 @@ public sealed class McpServerTests : IDisposable
 
         Assert.True(isError);
         Assert.Contains("Unknown tool", text);
+    }
+
+    private string Call(string tool, object arguments, string? model = null, IReadOnlyList<string>? folders = null)
+    {
+        string request = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = tool, arguments } });
+        var output = new StringWriter();
+        using var server = new McpServer(new StringReader(request + "\n"), output, _indexDir, null, model, folders);
+        server.Run();
+        using var answer = JsonDocument.Parse(output.ToString());
+        return answer.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+    }
+
+    private string AddFile(string name, string words, FileKind kind = FileKind.Doc, string index = IndexStore.MainFile)
+    {
+        string path = Path.Combine(_tempDir, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "RAW " + words);
+        using var store = new IndexStore(_indexDir, index);
+        long id = store.Insert(new CrawlCandidate(path, 10, 1, kind));
+        store.AddSegment(id, kind == FileKind.Pdf ? SegmentKind.Page : SegmentKind.Chunk, Modality.Text, 1, null, words, words);
+        store.Finish(id, FileState.Done);
+        return path;
+    }
+
+    [Fact]
+    public void Mcp_PdfIsAnsweredFromTheIndex()
+    {
+        string pdf = AddFile("Contract.pdf", "Signed in Riga", FileKind.Pdf);
+        string text = Call("read_document_content", new { path = pdf.ToUpperInvariant() });
+        Assert.Contains("Signed in Riga", text);
+        Assert.DoesNotContain("RAW", text);
+        Assert.DoesNotContain("WAI_McpTests", text[text.IndexOf('\n')..]);
+
+        string info = Call("get_document_info", new { path = pdf });
+        Assert.Contains("**Indexed Kind:** pdf", info);
+        Assert.Contains("**Indexed Segments:** 1", info);
+    }
+
+    [Theory]
+    [InlineData("read_document_content")]
+    [InlineData("get_document_info")]
+    public void Mcp_RefusesFilesOutsideTheIndexAndTheChosenFolders(string tool)
+    {
+        string chosen = AddFile(@"chosen\plan.txt", "launch plan");
+        string left = AddFile(@"left\old.txt", "folder removed from settings");
+        string secret = Path.Combine(_tempDir, "chosen", ".env");
+        File.WriteAllText(secret, "FAKE_KEY=not-a-real-secret");
+        string[] folders = [Path.Combine(_tempDir, "chosen")];
+
+        Assert.DoesNotContain("Access denied", Call(tool, new { path = chosen }, folders: folders));
+        Assert.Contains("Access denied", Call(tool, new { path = left }, folders: folders));
+        Assert.Contains("Access denied", Call(tool, new { path = secret }, folders: folders));
+        Assert.Contains("Access denied", Call(tool, new { path = secret }));
+        Assert.Contains("No documents matched", Call("search_documents", new { query = "removed" }, folders: folders));
+    }
+
+    [Fact]
+    public void Mcp_ServesTheIndexOfTheActiveModel()
+    {
+        string path = AddFile("zebra.txt", "zebra crossing", index: IndexStore.MainFileFor("bge-m3"));
+        Assert.Contains("zebra.txt", Call("search_documents", new { query = "zebra" }, model: "bge-m3"));
+        Assert.Contains("RAW zebra", Call("read_document_content", new { path }, model: "bge-m3"));
+        Assert.Contains("Index file not found", Call("search_documents", new { query = "zebra" }));
+    }
+
+    [Fact]
+    public void AppProfile_ReadsModelAndFoldersAndSurvivesDamage()
+    {
+        string file = Path.Combine(_tempDir, "settings.json");
+        Assert.Equal(new AppProfile(ModelCatalog.DefaultModelId, null), AppProfile.Read(file));
+        File.WriteAllText(file, "{ broken");
+        Assert.Equal(new AppProfile(ModelCatalog.DefaultModelId, null), AppProfile.Read(file));
+        string other = ModelCatalog.All.First(m => m.Id != ModelCatalog.DefaultModelId).Id;
+        File.WriteAllText(file, JsonSerializer.Serialize(new WAI.App.Settings { EmbeddingModel = other, Folders = [_tempDir] }));
+        var profile = AppProfile.Read(file);
+        Assert.Equal(other, profile.Model);
+        Assert.Equal([_tempDir], profile.Folders);
     }
 }

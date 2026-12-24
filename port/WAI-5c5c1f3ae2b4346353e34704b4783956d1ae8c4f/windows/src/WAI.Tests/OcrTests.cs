@@ -79,6 +79,35 @@ public class OcrTests
         Assert.Equal(string.Empty, result);
     }
 
+    [Fact]
+    public void Tesseract_over_its_limit_is_stopped()
+    {
+        WithFakeTesseract("waitfor /t 2 wai" + Guid.NewGuid().ToString("N") + " 2>nul\r\necho late>\"%~dp0late.txt\"", (exe, folder) =>
+        {
+            Assert.Equal(string.Empty, new TesseractOcrEngine(exe, limit: TimeSpan.FromMilliseconds(500)).Recognize(exe));
+            Thread.Sleep(2500);
+            Assert.False(File.Exists(Path.Combine(folder, "late.txt")), "Tesseract was left running.");
+        });
+    }
+
+    [Fact]
+    public void Tesseract_with_many_warnings_still_returns_its_text() =>
+        WithFakeTesseract("(for /L %%i in (1,1,3000) do @echo a long warning that fills the pipe buffer quickly 1>&2)\r\necho recognized>\"%~2.txt\"", (exe, _) =>
+            Assert.Equal("recognized", new TesseractOcrEngine(exe, limit: TimeSpan.FromSeconds(60)).Recognize(exe)));
+
+    private static void WithFakeTesseract(string script, Action<string, string> test)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "wai_ocr_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string exe = Path.Combine(folder, "tesseract.cmd");
+            File.WriteAllText(exe, "@echo off\r\n" + script + "\r\n");
+            test(exe, folder);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private sealed class MockOcrEngine : IOcrEngine
     {
         private readonly string _text;

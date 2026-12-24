@@ -52,11 +52,20 @@ public sealed class Database : IDisposable
         // so index files can be moved/deleted right after the store is disposed.
         _connection = new SqliteConnection(
             new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate }.ToString());
-        _connection.Open();
-        _connection.CreateCollation("WAI_PATH", (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a, b));
-        Execute(readOnly ? "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;"
-            : "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; " +
-              "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+        try
+        {
+            _connection.Open();
+            _connection.CreateCollation("WAI_PATH", (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a, b));
+            Execute(readOnly ? "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;"
+                : "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; " +
+                  "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+        }
+        catch
+        {
+            // Nobody else can close it: a corrupt file must stay movable.
+            _connection.Dispose();
+            throw;
+        }
     }
 
     internal Database OpenReader() => new(_path, readOnly: true);
@@ -121,7 +130,7 @@ public sealed class Database : IDisposable
                     Execute(depth == 0 ? "ROLLBACK" : "ROLLBACK TO " + savepoint);
                     if (depth != 0) Execute("RELEASE " + savepoint);
                 }
-                catch { }
+                catch (Exception error) { LocalLog.Error("database rollback", error); }
                 throw;
             }
             finally { _transactionDepth--; }

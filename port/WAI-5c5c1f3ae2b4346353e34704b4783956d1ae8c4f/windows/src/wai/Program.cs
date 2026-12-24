@@ -41,6 +41,7 @@ internal static class Program
             return 0;
         }
 
+        LocalLog.Sink = message => Console.Error.WriteLine("wai: " + message);
         string command = args[0];
         string indexDir = DefaultIndexDir();
         var rest = new List<string>();
@@ -142,7 +143,7 @@ internal static class Program
         store.Scope = folders;
         using var indexer = MakeIndexer(store, options, workers);
         var sync = indexer.Sync(folders);
-        int recovered = File.Exists(FindPdfium()) ? store.RetryMissingPdfiumFailures() : 0;
+        int recovered = File.Exists(NativeTools.BundledPdfium) ? store.RetryMissingPdfiumFailures() : 0;
         if (recovered > 0) Console.WriteLine($"retry: {recovered} PDFs previously blocked by missing PDFium");
         Console.WriteLine($"sync: +{sync.Added} ~{sync.Changed} ={sync.Unchanged} moved:{sync.Moved} -{sync.Removed}");
         // Leftover pending files (a stopped run) still need reading.
@@ -269,7 +270,7 @@ internal static class Program
         var crawler = new Crawler();
         var extractor = new DefaultExtractor(options,
             new WicImageDecoder(), new CompositeOcrEngine(),
-            new PdfiumEngine(FindPdfium()), FindFFmpeg(), null);
+            new PdfiumEngine(NativeTools.BundledPdfium), NativeTools.FFmpeg(), null);
         var indexer = new Indexer(store, options, crawler, () => MakeEmbedderFor(store.Directory), extractor);
         // A words-only index adopts a words-only fingerprint; when the real
         // model arrives the index is embedded again (vectors can't be mixed).
@@ -322,13 +323,13 @@ internal static class Program
     }
 
     // Null when the helper or model files are missing (caller falls back to words).
-    private static IReadOnlyList<float>? TryEmbedQuery(string query, bool code, string indexDir, bool quiet = false)
+    private static IReadOnlyList<float>? TryEmbedQuery(string query, bool code, string indexDir, bool quiet = false, string? model = null)
     {
         try
         {
             string exe = EmbedExe();
             if (!File.Exists(exe)) return null;
-            using IEmbedder w = new WorkerClient(new WorkerConfig(exe, WorkerArguments(), TextOnly: true,
+            using IEmbedder w = new WorkerClient(new WorkerConfig(exe, WorkerArguments(model), TextOnly: true,
                 LogPath: Path.Combine(indexDir, "worker.log")));
             string prompted = code ? Prompts.CodeQuery(query) : Prompts.Query(query);
             var rows = w.EmbedTexts([prompted]);
@@ -342,9 +343,9 @@ internal static class Program
         }
     }
 
-    private static IReadOnlyList<string> WorkerArguments()
+    private static IReadOnlyList<string> WorkerArguments(string? chosen = null)
     {
-        string model = Environment.GetEnvironmentVariable("WAI_MODEL") ?? ModelCatalog.DefaultModelId;
+        string model = chosen ?? Environment.GetEnvironmentVariable("WAI_MODEL") ?? ModelCatalog.DefaultModelId;
         string backend = Environment.GetEnvironmentVariable("WAI_BACKEND") ?? "auto";
         if (backend is not ("auto" or "cpu" or "vulkan" or "cuda"))
             throw new ArgumentException("WAI_BACKEND must be auto, cpu, vulkan or cuda.");
@@ -353,20 +354,6 @@ internal static class Program
     }
 
     private static bool AnyModelReady() => File.Exists(EmbedExe());
-
-    private static FFmpegPaths FindFFmpeg()
-    {
-        // Test override only: WAI_FFMPEG points at a folder with ffmpeg.exe
-        // + ffprobe.exe (your own install). The ship bundles its own copies
-        // next to the exe; nothing here depends on what's on PATH.
-        if (Environment.GetEnvironmentVariable("WAI_FFMPEG") is { Length: > 0 } dir)
-            return new FFmpegPaths(Path.Combine(dir, "ffmpeg.exe"), Path.Combine(dir, "ffprobe.exe"));
-        string app = AppContext.BaseDirectory;
-        return new FFmpegPaths(Path.Combine(app, "ffmpeg.exe"), Path.Combine(app, "ffprobe.exe"));
-    }
-
-    private static string FindPdfium() =>
-        Path.Combine(AppContext.BaseDirectory, "pdfium.dll");
 
     private static HashSet<FileKind>? ParseKinds(string csv)
     {
@@ -394,16 +381,30 @@ internal static class Program
         return $"{seconds / 3600:0.0} h";
     }
 
+    // The app's model and folders describe the app's own index only, not one named by hand.
+    private static AppProfile ProfileFor(string indexDir)
+    {
+        string? home = Environment.GetEnvironmentVariable("WAI_HOME") is { Length: > 0 } chosen ? chosen : null;
+        string dir = home ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WAI");
+        bool appIndex = home is not null || string.Equals(Path.GetFullPath(indexDir).TrimEnd('\\'),
+            Path.GetFullPath(Path.Combine(dir, "index.noindex")), StringComparison.OrdinalIgnoreCase);
+        return appIndex ? AppProfile.Read(Path.Combine(dir, "settings.json")) : new(ModelCatalog.DefaultModelId, null);
+    }
+
     private static int RunMcp(string indexDir)
     {
         // MCP communicates over stdin/stdout using JSON-RPC 2.0 lines.
         // Diagnostics and logs go strictly to Console.Error to avoid corrupting the JSON-RPC stream.
-        Console.Error.WriteLine($"[wai-mcp] Starting Model Context Protocol server (index: {indexDir})...");
+        var profile = ProfileFor(indexDir);
+        string model = Environment.GetEnvironmentVariable("WAI_MODEL") is { Length: > 0 } forced ? forced : profile.Model;
+        Console.Error.WriteLine($"[wai-mcp] Starting Model Context Protocol server (index: {indexDir}, model: {model})...");
         using var server = new McpServer(
             Console.In,
             Console.Out,
             indexDir,
-            queryEmbedder: (query, isCode) => TryEmbedQuery(query, isCode, indexDir, quiet: true));
+            queryEmbedder: (query, isCode) => TryEmbedQuery(query, isCode, indexDir, quiet: true, model),
+            model: model,
+            folders: profile.Folders);
         server.Run();
         return 0;
     }

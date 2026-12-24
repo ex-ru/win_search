@@ -471,8 +471,10 @@ public sealed class Indexer : System.IDisposable
                 {
                     results = Commit(prepared);
                 }
-                catch (WorkerError error) when (error.Failure != WorkerError.Kind.NotFound)
+                catch (WorkerError error) when (error.Failure is WorkerError.Kind.Died or WorkerError.Kind.Failed)
                 {
+                    // A helper that never started ends the run instead: the
+                    // files stay queued and no attempt is counted against them.
                     // A dead helper used to end the whole run, leaving the
                     // file that killed it first in line to kill the next run
                     // too. Now the run goes on without it; the file is tried
@@ -597,7 +599,13 @@ public sealed class Indexer : System.IDisposable
         {
             if (_workers.Count == 0)
             {
-                var started = _makeEmbedder();
+                IEmbedder started;
+                try { started = _makeEmbedder(); }
+                catch (WorkerError error) when (error.Failure is WorkerError.Kind.Died or WorkerError.Kind.Failed)
+                {
+                    throw WorkerError.NotStarted(error);
+                }
+
                 _vectorDimension = started.Info.Dim;
                 string fingerprint = $"{started.Info.VectorSource} | {_options.Fingerprint}";
                 try
@@ -618,7 +626,11 @@ public sealed class Indexer : System.IDisposable
             while (_workers.Count < WorkerCount)
             {
                 try { _workers.Add(_makeEmbedder()); }
-                catch { break; } // one helper is enough when a second won't start
+                catch (System.Exception error) // one helper is enough when a second won't start
+                {
+                    LocalLog.Error("another model helper", error);
+                    break;
+                }
             }
             var worker = _workers[_nextWorker % _workers.Count];
             _nextWorker++;
@@ -741,15 +753,8 @@ public sealed class Indexer : System.IDisposable
                 {
                     // Fallback for models without vision projector (e.g. text-only models):
                     // Embed OCR text or file title so image remains searchable across all modalities!
-                    float[]? fallbackVec = null;
-                    string docTitle = System.IO.Path.GetFileName(file.Path);
-                    string textContent = item.Ocr.Length > 0 ? item.Ocr : System.IO.Path.GetFileNameWithoutExtension(file.Path);
-                    try
-                    {
-                        var fv = worker.EmbedTexts(new[] { Prompts.Document(docTitle, textContent) });
-                        if (fv.Length > 0 && fv[0].Length == _vectorDimension) fallbackVec = fv[0];
-                    }
-                    catch { }
+                    var fallbackVec = TextVector(worker, file,
+                        item.Ocr.Length > 0 ? item.Ocr : System.IO.Path.GetFileNameWithoutExtension(file.Path));
 
                     _store.AddSegment(file.Id, SegmentKind.Image, Modality.Image, vector: fallbackVec);
                     if (item.Ocr.Length > 0)
@@ -1012,13 +1017,7 @@ public sealed class Indexer : System.IDisposable
         float[]? fallbackAudioVec = null;
         if (vectors.Length == 0 || vectors[0].Vector == null)
         {
-            try
-            {
-                string title = System.IO.Path.GetFileName(file.Path);
-                var fv = worker.EmbedTexts(new[] { Prompts.Document(title, System.IO.Path.GetFileNameWithoutExtension(file.Path)) });
-                if (fv.Length > 0 && fv[0].Length == _vectorDimension) fallbackAudioVec = fv[0];
-            }
-            catch { }
+            fallbackAudioVec = TextVector(worker, file, System.IO.Path.GetFileNameWithoutExtension(file.Path));
         }
 
         _store.Transact(() =>
@@ -1038,6 +1037,21 @@ public sealed class Indexer : System.IDisposable
         });
 
         return (FileState.Done, $"{pieces.Count} windows, {(int)duration} s");
+    }
+
+    /// <summary>For models that cannot see or hear: the file is found by its text or name.</summary>
+    private float[]? TextVector(IEmbedder worker, FileRecord file, string text)
+    {
+        try
+        {
+            var vectors = worker.EmbedTexts(new[] { Prompts.Document(System.IO.Path.GetFileName(file.Path), text) });
+            return vectors.Length > 0 && vectors[0].Length == _vectorDimension ? vectors[0] : null;
+        }
+        catch (System.Exception error)
+        {
+            LocalLog.Error("indexing by text", error);
+            return null;
+        }
     }
 
     private (string State, string? Note) VideoFile(
@@ -1061,13 +1075,7 @@ public sealed class Indexer : System.IDisposable
         bool allSoundNull = soundVectors.Length == 0 || soundVectors.All(v => v.Vector == null);
         if (allFrameNull && allSoundNull)
         {
-            try
-            {
-                string title = System.IO.Path.GetFileName(file.Path);
-                var fv = worker.EmbedTexts(new[] { Prompts.Document(title, System.IO.Path.GetFileNameWithoutExtension(file.Path)) });
-                if (fv.Length > 0 && fv[0].Length == _vectorDimension) fallbackVideoVec = fv[0];
-            }
-            catch { }
+            fallbackVideoVec = TextVector(worker, file, System.IO.Path.GetFileNameWithoutExtension(file.Path));
         }
 
         _store.Transact(() =>

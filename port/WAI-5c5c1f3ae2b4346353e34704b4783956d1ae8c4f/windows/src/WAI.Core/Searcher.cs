@@ -213,6 +213,37 @@ public sealed class Searcher : IDisposable
         }
     }
 
+    /// <summary>One search as typed, with what every stage needs to know about it.</summary>
+    private sealed record Request(
+        string Text,
+        List<string> Terms,
+        List<string>? Identifier,
+        PathScope Scope,
+        HashSet<FileKind>? Kinds,
+        CancellationToken Cancellation);
+
+    /// <summary>The best segment of each file by meaning, and the bar a file has to clear.</summary>
+    private sealed class MeaningMatches(double gate)
+    {
+        public Dictionary<long, (double Z, double Cosine, int Row)> Best { get; } = new();
+        public double Gate { get; set; } = gate;
+        public bool SmallSample { get; set; }
+
+        public bool Qualifies((double Z, double Cosine, int Row) value) =>
+            value.Z >= Gate && (!SmallSample || value.Cosine > 0);
+    }
+
+    /// <summary>Files found by words: their best row in BM25 order (rank from 1), and the
+    /// share of the query's words each one contains.</summary>
+    private sealed class WordMatches
+    {
+        public Dictionary<long, (int Rank, long Segment, string? Snippet)> Ranked { get; } = new();
+        public Dictionary<long, double> Coverage { get; } = new();
+    }
+
+    private readonly record struct FileDetails(string Path, FileKind Kind, double Modified, long Size, string? Json);
+    private readonly record struct SegmentDetails(SegmentKind Kind, double? Loc, double? End, string? Excerpt);
+
     private List<SearchHit> SearchLocked(
         string text,
         IReadOnlyList<float>? queryVector,
@@ -225,303 +256,306 @@ public sealed class Searcher : IDisposable
     {
         if (limit <= 0 || kinds is { Count: 0 }) return new();
         text = TextSanitize.Clean(text); // typed or pasted text can hold lone surrogates
-        double ww = wordWeight ?? (IsCode ? CodeWordWeight : WordWeight);
         if (queryVector is not null && !VectorsLoaded)
             ReloadLocked(cancellationToken);
         // Capture one scope and one committed SQLite snapshot for the entire request.
         var scope = _store.ScopeSnapshot;
-        var fileKind = new Dictionary<long, FileKind>();
         if (scope.Roots is { Count: 0 }) return new();
+        var request = new Request(text, Terms(text), IsCode ? CodeLookup.Identifier(text) : null,
+            scope, kinds, cancellationToken);
+
         // Keyword-only searches do not need an O(all files) metadata scan on every keystroke.
-        if (queryVector is not null && _rowFile.Count > 0)
-            _db.Query("SELECT " + VersionColumns + " FROM files WHERE 1" + scope.Sql(), scope.Values, r =>
+        var fileKinds = queryVector is not null && _rowFile.Count > 0
+            ? FilesWithCurrentVectors(request)
+            : new Dictionary<long, FileKind>();
+        var meaning = MatchMeaning(request, queryVector, fileKinds, zGate);
+        var words = MatchWords(request, prefixLast, fileKinds);
+        var top = ScoreFiles(request, meaning, words, fileKinds, wordWeight ?? (IsCode ? CodeWordWeight : WordWeight))
+            .OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key).Take(limit).ToArray();
+        return BuildHits(request, top, meaning, words);
+    }
+
+    /// <summary>The files in scope whose loaded vectors still describe them.</summary>
+    private Dictionary<long, FileKind> FilesWithCurrentVectors(Request request)
+    {
+        var fileKinds = new Dictionary<long, FileKind>();
+        _db.Query("SELECT " + VersionColumns + " FROM files WHERE 1" + request.Scope.Sql(), request.Scope.Values, r =>
+        {
+            request.Cancellation.ThrowIfCancellationRequested();
+            long id = r.GetInt64(0);
+            var current = ReadFileVersion(r);
+            // Requeue/deletion can replace segment IDs while this vector snapshot is loaded.
+            // Until Reload, changed files still participate through their current keyword rows.
+            if (_fileVersions.TryGetValue(id, out var loaded) && loaded == current &&
+                (request.Kinds is null || request.Kinds.Contains(current.Kind))) fileKinds[id] = current.Kind;
+        });
+        return fileKinds;
+    }
+
+    /// <summary>Meaning: scores every vector on this query's scale, keeps each file's best segment.</summary>
+    private MeaningMatches MatchMeaning(Request request, IReadOnlyList<float>? queryVector,
+        Dictionary<long, FileKind> fileKinds, double zGate)
+    {
+        var matches = new MeaningMatches(zGate);
+        if (queryVector is null || queryVector.Count != (_vectors?.Dimension ?? _dimension) || _rowFile.Count == 0)
+            return matches;
+
+        float[] scores = Score(queryVector, request.Cancellation);
+        IReadOnlyList<bool> scale = _rowSetsScale;
+        if (request.Scope.Roots is not null || request.Kinds is not null || fileKinds.Count < _fileVersions.Count)
+            scale = _rowSetsScale.Select((setsScale, row) => setsScale && fileKinds.ContainsKey(_rowFile[row])).ToArray();
+        // With n centered samples, z cannot exceed sqrt(n - 1). A fixed gate of 2
+        // therefore suppresses every semantic result in collections with 2-5 vectors.
+        // Keep a conservative 90% of that attainable bound; large collections are unchanged.
+        int samples = 0;
+        for (int row = 0; row < scale.Count && samples < 6; row++)
+            if (scale[row]) samples++;
+        if (samples is >= 2 and < 6)
+        {
+            matches.Gate = Math.Min(zGate, 0.9 * Math.Sqrt(samples - 1));
+            matches.SmallSample = matches.Gate < zGate;
+        }
+
+        double[] meaning = VectorMath.Meaning(scores, _rowModality, scale);
+        for (int row = 0; row < scores.Length; row++)
+        {
+            if ((row & 1023) == 0) request.Cancellation.ThrowIfCancellationRequested();
+            long file = _rowFile[row];
+            if (!fileKinds.ContainsKey(file))
+                continue;
+            double z = meaning[row];
+            if (!matches.Best.TryGetValue(file, out var previous) || z > previous.Z)
+                matches.Best[file] = (z, scores[row], row);
+        }
+        return matches;
+    }
+
+    /// <summary>Words: FTS5 with Porter stemming over file names, folder names, OCR, page
+    /// and document text. A name from code is matched as one phrase, as written.
+    /// Adds the kinds of the files it finds to <paramref name="fileKinds"/>.</summary>
+    private WordMatches MatchWords(Request request, bool prefixLast, Dictionary<long, FileKind> fileKinds)
+    {
+        var matches = new WordMatches();
+        List<string> patterns = request.Identifier is not null
+            ? new List<string> { CodeLookup.Phrase(request.Identifier) }
+            : Patterns(request.Terms, prefixLast);
+        if (patterns.Count == 0)
+            return matches;
+
+        var values = new List<SqlValue> { SqlValue.Text(string.Join(" OR ", patterns)) };
+        values.AddRange(request.Scope.Values);
+        string kindFilter = "";
+        if (request.Kinds is not null)
+        {
+            kindFilter = " AND f.kind IN (" + string.Join(",", request.Kinds.Select(_ => "?")) + ")";
+            values.AddRange(request.Kinds.Select(k => SqlValue.Text(k.ToStorageString())));
+        }
+        _db.Query("SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original, f.kind FROM fts " +
+                  "JOIN segments s ON s.id = fts.rowid JOIN files f ON f.id = s.file " +
+                  "WHERE fts MATCH ?" + request.Scope.Sql("f.path") + kindFilter +
+                  " ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000", values, r =>
+        {
+            request.Cancellation.ThrowIfCancellationRequested();
+            long file = r.GetInt64(0);
+            if (matches.Ranked.Count >= 100 || matches.Ranked.ContainsKey(file))
+                return;
+            fileKinds[file] = FileKindStrings.Parse(r.NullableText(4));
+            string? snippet = r.NullableText(2);
+            if (r.NullableText(3) is string original)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                long id = r.GetInt64(0);
-                var current = ReadFileVersion(r);
-                // Requeue/deletion can replace segment IDs while this vector snapshot is loaded.
-                // Until Reload, changed files still participate through their current keyword rows.
-                if (_fileVersions.TryGetValue(id, out var loaded) && loaded == current &&
-                    (kinds is null || kinds.Contains(current.Kind))) fileKind[id] = current.Kind;
+                // One poisoned row must not kill the search: keep
+                // SQLite's snippet when ours can't handle the text.
+                try { snippet = SearchText.Snippet(original, request.Terms) ?? snippet; }
+                catch { }
+            }
+            matches.Ranked[file] = (matches.Ranked.Count + 1, r.GetInt64(1), snippet);
+        });
+        if (matches.Ranked.Count == 0)
+            return matches;
+
+        string files = string.Join(",", matches.Ranked.Keys);
+        foreach (string pattern in patterns)
+        {
+            request.Cancellation.ThrowIfCancellationRequested();
+            _db.Query("SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid " +
+                      "WHERE fts MATCH ? AND s.file IN (" + files + ")",
+                new[] { SqlValue.Text(pattern) }, r =>
+            {
+                long file = r.GetInt64(0);
+                matches.Coverage[file] = matches.Coverage.GetValueOrDefault(file) + 1.0 / patterns.Count;
             });
-        bool Allowed(long file) => fileKind.ContainsKey(file);
-
-        // Meaning: score every vector on this query's scale, keep each file's best segment.
-        var best = new Dictionary<long, (double Z, double Cosine, int Row)>();
-        double semanticGate = zGate;
-        bool smallSampleCalibration = false;
-        int searchDim = _vectors?.Dimension ?? _dimension;
-        if (queryVector is not null && queryVector.Count == searchDim && _rowFile.Count > 0)
-        {
-            float[] scores = Score(queryVector, cancellationToken);
-            IReadOnlyList<bool> scale = _rowSetsScale;
-            if (scope.Roots is not null || kinds is not null || fileKind.Count < _fileVersions.Count)
-                scale = _rowSetsScale.Select((setsScale, row) => setsScale && Allowed(_rowFile[row])).ToArray();
-            // With n centered samples, z cannot exceed sqrt(n - 1). A fixed gate of 2
-            // therefore suppresses every semantic result in collections with 2-5 vectors.
-            // Keep a conservative 90% of that attainable bound; large collections are unchanged.
-            int samples = 0;
-            for (int row = 0; row < scale.Count && samples < 6; row++)
-                if (scale[row]) samples++;
-            if (samples is >= 2 and < 6)
-            {
-                semanticGate = Math.Min(zGate, 0.9 * Math.Sqrt(samples - 1));
-                smallSampleCalibration = semanticGate < zGate;
-            }
-            double[] meaning = VectorMath.Meaning(scores, _rowModality, scale);
-            for (int row = 0; row < scores.Length; row++)
-            {
-                if ((row & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
-                if (!Allowed(_rowFile[row]))
-                    continue;
-                double z = meaning[row];
-                if (!best.TryGetValue(_rowFile[row], out var prev) || z > prev.Z)
-                    best[_rowFile[row]] = (z, scores[row], row);
-            }
         }
+        return matches;
+    }
 
-        // Words: FTS5 with Porter stemming over file names, folder names, OCR, page
-        // and document text. A name from code is matched as one phrase, as written.
-        List<string> terms = Terms(text);
-        List<string>? identifier = IsCode ? CodeLookup.Identifier(text) : null;
-        var words = new List<(long File, long Segment, string? Snippet)>();
-        var coverage = new Dictionary<long, double>();
-        List<string> patterns = identifier is not null
-            ? new List<string> { CodeLookup.Phrase(identifier) }
-            : Patterns(terms, prefixLast);
-        if (patterns.Count > 0)
-        {
-            var seen = new HashSet<long>();
-            var values = new List<SqlValue> { SqlValue.Text(string.Join(" OR ", patterns)) };
-            values.AddRange(scope.Values);
-            string kindFilter = "";
-            if (kinds is not null)
-            {
-                kindFilter = " AND f.kind IN (" + string.Join(",", kinds.Select(_ => "?")) + ")";
-                values.AddRange(kinds.Select(k => SqlValue.Text(k.ToStorageString())));
-            }
-            _db.Query("SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original, f.kind FROM fts " +
-                            "JOIN segments s ON s.id = fts.rowid JOIN files f ON f.id = s.file " +
-                            "WHERE fts MATCH ?" + scope.Sql("f.path") + kindFilter +
-                            " ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000", values, r =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    long file = r.GetInt64(0);
-                    if (words.Count >= 100 || !seen.Add(file))
-                        return;
-                    fileKind[file] = FileKindStrings.Parse(r.NullableText(4));
-                    string? original = r.NullableText(3);
-                    string? fallback = r.NullableText(2);
-                    string? snippet = fallback;
-                    if (original is not null)
-                    {
-                        // One poisoned row must not kill the search: fall back
-                        // to SQLite's snippet when ours can't handle the text.
-                        try { snippet = SearchText.Snippet(original, terms) ?? fallback; }
-                        catch { snippet = fallback; }
-                    }
-                    words.Add((file, r.GetInt64(1), snippet));
-                });
-            if (words.Count > 0)
-            {
-                string files = string.Join(",", words.Select(w => w.File));
-                foreach (string pattern in patterns)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _db.Query("SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid " +
-                                    "WHERE fts MATCH ? AND s.file IN (" + files + ")",
-                        new[] { SqlValue.Text(pattern) }, r =>
-                        {
-                            coverage[r.GetInt64(0)] =
-                                coverage.GetValueOrDefault(r.GetInt64(0)) + 1.0 / patterns.Count;
-                        });
-                }
-            }
-        }
-
-        // A file qualifies by standing out in meaning, or by containing at least half
-        // of the query's words, or appearing in top keyword search results.
-        bool lookup = IsLookup(terms) || identifier is not null;
+    /// <summary>A file qualifies by standing out in meaning, or by appearing among the
+    /// top keyword results. Its score adds up meaning, words, kind and file name.</summary>
+    private Dictionary<long, double> ScoreFiles(Request request, MeaningMatches meaning, WordMatches words,
+        Dictionary<long, FileKind> fileKinds, double wordWeight)
+    {
+        bool lookup = IsLookup(request.Terms) || request.Identifier is not null;
         double meaningWeight = lookup ? 0.5 : 1;
-        double wordsWeight = lookup ? ww * 3 : ww * 2;
-        var hinted = KindHints(text);
-        var candidates = new HashSet<long>();
-        bool QualifiesMeaning((double Z, double Cosine, int Row) value) =>
-            value.Z >= semanticGate && (!smallSampleCalibration || value.Cosine > 0);
-        foreach (var kv in best)
-        {
-            if (QualifiesMeaning(kv.Value))
-                candidates.Add(kv.Key);
-        }
-        foreach (var kv in coverage)
-        {
-            if (kv.Value >= 0.5)
-                candidates.Add(kv.Key);
-        }
-        foreach (var w in words)
-        {
-            candidates.Add(w.File);
-        }
+        double wordsWeight = lookup ? wordWeight * 3 : wordWeight * 2;
+        var hinted = KindHints(request.Text);
+        var name = QueryName.Parse(request.Text);
 
-        var wordRank = new Dictionary<long, (int Rank, (long Segment, string? Snippet) Match)>();
-        for (int i = 0; i < words.Count; i++)
-        {
-            if (!wordRank.ContainsKey(words[i].File))
-                wordRank[words[i].File] = (i + 1, (words[i].Segment, words[i].Snippet));
-        }
-
-        string queryTrim = text.Trim();
-        string queryStem = Path.HasExtension(queryTrim)
-            ? Path.GetFileNameWithoutExtension(queryTrim)
-            : queryTrim;
-        string queryExt = Path.GetExtension(queryTrim);
-        if (queryExt.StartsWith('.')) queryExt = queryExt[1..];
+        var candidates = new HashSet<long>(words.Ranked.Keys);
+        foreach (var (file, match) in meaning.Best)
+            if (meaning.Qualifies(match)) candidates.Add(file);
 
         var scored = new Dictionary<long, double>();
         foreach (long file in candidates)
         {
-            double cov = coverage.GetValueOrDefault(file);
-            double s = meaningWeight * Math.Max(best.TryGetValue(file, out var b) ? b.Z : 0, 0) +
-                       wordsWeight * Math.Pow(cov, 1.5);
-            if (fileKind.TryGetValue(file, out var k) && hinted.Contains(k))
-                s += 1;
-
+            double z = meaning.Best.TryGetValue(file, out var match) ? match.Z : 0;
+            double score = meaningWeight * Math.Max(z, 0) +
+                           wordsWeight * Math.Pow(words.Coverage.GetValueOrDefault(file), 1.5);
+            if (fileKinds.TryGetValue(file, out var kind) && hinted.Contains(kind))
+                score += 1;
             // BM25 keyword rank boost for top results
-            if (wordRank.TryGetValue(file, out var wr) && wr.Rank <= 10)
-            {
-                s += Math.Max(0.5, 3.0 - 0.25 * (wr.Rank - 1));
-            }
-
-            // Filename and path boosting
-            if (_fileVersions.TryGetValue(file, out var ver))
-            {
-                string fName = Path.GetFileName(ver.Path);
-                string fStem = Path.GetFileNameWithoutExtension(ver.Path);
-                string fExt = Path.GetExtension(ver.Path);
-                if (fExt.StartsWith('.')) fExt = fExt[1..];
-
-                bool exactFile = string.Equals(fName, queryTrim, StringComparison.OrdinalIgnoreCase);
-                bool exactStem = !string.IsNullOrEmpty(queryStem) && string.Equals(fStem, queryStem, StringComparison.OrdinalIgnoreCase);
-                bool extMatch = !string.IsNullOrEmpty(queryExt) && string.Equals(fExt, queryExt, StringComparison.OrdinalIgnoreCase);
-
-                if (exactFile)
-                {
-                    s += 12.0;
-                }
-                else if (exactStem)
-                {
-                    s += 8.0;
-                    if (extMatch) s += 4.0;
-                }
-                else if (!string.IsNullOrEmpty(queryStem) && queryStem.Length >= 2 && fStem.StartsWith(queryStem, StringComparison.OrdinalIgnoreCase))
-                {
-                    s += 5.0;
-                    if (extMatch) s += 2.0;
-                }
-                else if (!string.IsNullOrEmpty(queryStem) && queryStem.Length >= 2 && fName.Contains(queryStem, StringComparison.OrdinalIgnoreCase))
-                {
-                    s += 3.5;
-                }
-                else if (terms.Count > 0 && terms.All(t => fName.Contains(t, StringComparison.OrdinalIgnoreCase)))
-                {
-                    s += 3.0;
-                }
-            }
-
-            scored[file] = s;
+            if (words.Ranked.TryGetValue(file, out var ranked) && ranked.Rank <= 10)
+                score += Math.Max(0.5, 3.0 - 0.25 * (ranked.Rank - 1));
+            if (_fileVersions.TryGetValue(file, out var version))
+                score += NameBoost(version.Path, name, request.Terms);
+            scored[file] = score;
         }
+        return scored;
+    }
 
-        var top = scored.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key).Take(limit).ToArray();
+    /// <summary>The query read as a file name: "report.pdf" is the stem "report" and "pdf".</summary>
+    private readonly record struct QueryName(string Whole, string Stem, string Extension)
+    {
+        public static QueryName Parse(string text)
+        {
+            string whole = text.Trim();
+            return new(whole, Path.HasExtension(whole) ? Path.GetFileNameWithoutExtension(whole) : whole,
+                Path.GetExtension(whole).TrimStart('.'));
+        }
+    }
+
+    /// <summary>Exact names come first, whatever their meaning scores.</summary>
+    private static double NameBoost(string path, QueryName query, List<string> terms)
+    {
+        const StringComparison ignoreCase = StringComparison.OrdinalIgnoreCase;
+        string name = Path.GetFileName(path);
+        string stem = Path.GetFileNameWithoutExtension(path);
+        if (string.Equals(name, query.Whole, ignoreCase))
+            return 12.0;
+
+        bool sameExtension = query.Extension.Length > 0 &&
+            string.Equals(Path.GetExtension(path).TrimStart('.'), query.Extension, ignoreCase);
+        if (query.Stem.Length > 0 && string.Equals(stem, query.Stem, ignoreCase))
+            return sameExtension ? 12.0 : 8.0;
+        if (query.Stem.Length >= 2 && stem.StartsWith(query.Stem, ignoreCase))
+            return sameExtension ? 7.0 : 5.0;
+        if (query.Stem.Length >= 2 && name.Contains(query.Stem, ignoreCase))
+            return 3.5;
+        return terms.Count > 0 && terms.All(t => name.Contains(t, ignoreCase)) ? 3.0 : 0;
+    }
+
+    /// <summary>Picks the segment to show for each file and reads what the results need.</summary>
+    private List<SearchHit> BuildHits(Request request, KeyValuePair<long, double>[] top,
+        MeaningMatches meaning, WordMatches words)
+    {
         var places = new Dictionary<long, (long Segment, double? Focus)>();
         var wantedSegments = new HashSet<long>();
-        foreach (var kv in top)
+        foreach (var (file, _) in top)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            bool hasSemantic = best.TryGetValue(kv.Key, out var semantic);
-            bool hasKeyword = wordRank.TryGetValue(kv.Key, out var keyword);
-            bool useMeaning = hasSemantic && (QualifiesMeaning(semantic) || !hasKeyword);
-            long segmentId;
-            if (useMeaning) segmentId = _rowSegment[semantic.Row];
-            else if (hasKeyword) segmentId = keyword.Match.Segment;
-            else
-            {
-                long firstSeg = 0;
-                _db.Query("SELECT id FROM segments WHERE file = ? ORDER BY id LIMIT 1", new[] { SqlValue.Int(kv.Key) }, r => firstSeg = r.GetInt64(0));
-                if (firstSeg == 0) continue;
-                segmentId = firstSeg;
-            }
-            (long Segment, double? Focus) place = (segmentId, null);
-            if (IsCode)
-                place = CodePlace(kv.Key, segmentId, places.Count < 10 ? identifier : null, text, terms,
-                    hasKeyword && keyword.Match.Segment == segmentId || identifier is not null);
-            places[kv.Key] = place;
+            request.Cancellation.ThrowIfCancellationRequested();
+            if (PlaceIn(file, request, meaning, words, findDefinition: places.Count < 10) is not { } place) continue;
+            places[file] = place;
             wantedSegments.Add(place.Segment);
-            if (hasKeyword) wantedSegments.Add(keyword.Match.Segment);
+            if (words.Ranked.TryGetValue(file, out var keyword)) wantedSegments.Add(keyword.Segment);
         }
-        var fileMetadata = new Dictionary<long, (string Path, FileKind Kind, double Modified, long Size, string? Json)>();
-        var segments = new Dictionary<long, (SegmentKind Kind, double? Loc, double? End, string? Excerpt)>();
-        foreach (var batch in top.Chunk(400))
+        var files = ReadFiles(top.Select(kv => kv.Key), request.Cancellation);
+        var segments = ReadSegments(wantedSegments, request.Cancellation);
+
+        var hits = new List<SearchHit>();
+        foreach (var (file, score) in top)
+        {
+            request.Cancellation.ThrowIfCancellationRequested();
+            if (!places.TryGetValue(file, out var place) || !files.TryGetValue(file, out var details) ||
+                !segments.TryGetValue(place.Segment, out var segment)) continue;
+            bool hasMeaning = meaning.Best.TryGetValue(file, out var semantic);
+            bool hasKeyword = words.Ranked.TryGetValue(file, out var keyword);
+            string? snippet = hasKeyword ? MatchedWords(keyword.Segment, keyword.Snippet, place.Segment, segments) : null;
+            hits.Add(new SearchHit(details.Path, details.Kind, score,
+                hasMeaning ? semantic.Z : null, hasMeaning ? semantic.Cosine : null,
+                hasKeyword ? keyword.Rank : null, segment.Kind, place.Segment, segment.Loc, segment.End,
+                snippet ?? segment.Excerpt, details.Modified, details.Size, ReadInfo(details.Json))
+            {
+                Focus = place.Focus,
+            });
+        }
+        return hits;
+    }
+
+    /// <summary>The segment a file's result points at: where its meaning stands out, else
+    /// where the words are, else its first one. Null when the file has none.</summary>
+    private (long Segment, double? Focus)? PlaceIn(long file, Request request, MeaningMatches meaning,
+        WordMatches words, bool findDefinition)
+    {
+        bool hasKeyword = words.Ranked.TryGetValue(file, out var keyword);
+        long segment = 0;
+        if (meaning.Best.TryGetValue(file, out var semantic) && (meaning.Qualifies(semantic) || !hasKeyword))
+            segment = _rowSegment[semantic.Row];
+        else if (hasKeyword)
+            segment = keyword.Segment;
+        else
+            _db.Query("SELECT id FROM segments WHERE file = ? ORDER BY id LIMIT 1", new[] { SqlValue.Int(file) },
+                r => segment = r.GetInt64(0));
+        if (segment == 0) return null;
+        if (!IsCode) return (segment, null);
+        return CodePlace(file, segment, findDefinition ? request.Identifier : null, request.Text, request.Terms,
+            wordsHere: hasKeyword && keyword.Segment == segment || request.Identifier is not null);
+    }
+
+    private Dictionary<long, FileDetails> ReadFiles(IEnumerable<long> ids, CancellationToken cancellationToken)
+    {
+        var files = new Dictionary<long, FileDetails>();
+        foreach (var batch in ids.Chunk(400))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string ids = string.Join(",", batch.Select(kv => kv.Key));
-            _db.Query("SELECT id, path, kind, mtime, size, info FROM files WHERE id IN (" + ids + ")", r =>
-                fileMetadata[r.GetInt64(0)] = (r.GetString(1), FileKindStrings.Parse(r.NullableText(2)), r.GetDouble(3), r.GetInt64(4), r.NullableText(5)));
+            _db.Query("SELECT id, path, kind, mtime, size, info FROM files WHERE id IN (" + string.Join(",", batch) + ")", r =>
+                files[r.GetInt64(0)] = new(r.GetString(1), FileKindStrings.Parse(r.NullableText(2)),
+                    r.GetDouble(3), r.GetInt64(4), r.NullableText(5)));
         }
-        foreach (var batch in wantedSegments.Chunk(400))
+        return files;
+    }
+
+    private Dictionary<long, SegmentDetails> ReadSegments(IEnumerable<long> ids, CancellationToken cancellationToken)
+    {
+        var segments = new Dictionary<long, SegmentDetails>();
+        foreach (var batch in ids.Chunk(400))
         {
             cancellationToken.ThrowIfCancellationRequested();
             _db.Query("SELECT id, kind, loc, loc_end, excerpt FROM segments WHERE id IN (" + string.Join(",", batch) + ")", r =>
-                segments[r.GetInt64(0)] = (SegmentKindStrings.Parse(r.NullableText(1)), r.IsDBNull(2) ? null : r.GetDouble(2),
+                segments[r.GetInt64(0)] = new(SegmentKindStrings.Parse(r.NullableText(1)), r.IsDBNull(2) ? null : r.GetDouble(2),
                     r.IsDBNull(3) ? null : r.GetDouble(3), EncodingHelper.FixMojibake(r.NullableText(4))));
         }
-        var hits = new List<SearchHit>();
-        foreach (var kv in top)
+        return segments;
+    }
+
+    private static Dictionary<string, string> ReadInfo(string? json)
+    {
+        if (json is null) return new();
+        try { return System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new(); }
+        catch (System.Text.Json.JsonException) { return new(); }
+    }
+
+    /// <summary>Quotes the matched words only when they come from the segment we point at.
+    /// A segment with no place and no text of its own (a screenshot's image
+    /// vector) can borrow them from its file's OCR text.</summary>
+    private static string? MatchedWords(long matchedSegment, string? snippet, long shownSegment,
+        Dictionary<long, SegmentDetails> segments)
+    {
+        if (snippet is null || !snippet.Contains('«')) return null;
+        if (matchedSegment != shownSegment)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            long file = kv.Key;
-            double score = kv.Value;
-            bool hasSemantic = best.TryGetValue(file, out var semantic);
-            bool hasKeyword = wordRank.TryGetValue(file, out var keyword);
-            if (!places.TryGetValue(file, out var place)) continue;
-            long segmentId = place.Segment;
-            double? focus = place.Focus;
-            if (!fileMetadata.TryGetValue(file, out var metadata) || !segments.TryGetValue(segmentId, out var segmentMetadata)) continue;
-            string path = metadata.Path;
-            FileKind kind = metadata.Kind;
-            double modified = metadata.Modified;
-            long size = metadata.Size;
-            var info = new Dictionary<string, string>();
-            if (metadata.Json is not null)
-            {
-                try { info = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(metadata.Json) ?? new(); }
-                catch (System.Text.Json.JsonException) { }
-            }
-            SegmentKind segment = segmentMetadata.Kind;
-            double? loc = segmentMetadata.Loc, locEnd = segmentMetadata.End;
-            string? storedExcerpt = segmentMetadata.Excerpt;
-            // Quote the matched words only when they come from the segment we point at.
-            // A segment with no place and no text of its own (a screenshot's image
-            // vector) can borrow them from its file's OCR text.
-            string? snippet = null;
-            if (hasKeyword && keyword.Match.Segment == segmentId && keyword.Match.Snippet is not null &&
-                keyword.Match.Snippet.Contains('«'))
-                snippet = EncodingHelper.FixMojibake(Excerpt(keyword.Match.Snippet, 400));
-            if (snippet is null && storedExcerpt is null && loc is null && hasKeyword &&
-                keyword.Match.Snippet is not null && keyword.Match.Snippet.Contains('«'))
-            {
-                if (segments.TryGetValue(keyword.Match.Segment, out var matched) && matched.Kind != SegmentKind.Name)
-                    snippet = EncodingHelper.FixMojibake(Excerpt(keyword.Match.Snippet, 400));
-            }
-            var hit = new SearchHit(path, kind, score,
-                hasSemantic ? semantic.Z : null, hasSemantic ? semantic.Cosine : null,
-                hasKeyword ? keyword.Rank : null, segment, segmentId, loc, locEnd,
-                snippet ?? storedExcerpt, modified, size, info)
-            {
-                Focus = focus,
-            };
-            hits.Add(hit);
+            var shown = segments[shownSegment];
+            if (shown.Excerpt is not null || shown.Loc is not null ||
+                !segments.TryGetValue(matchedSegment, out var matched) || matched.Kind == SegmentKind.Name) return null;
         }
-        return hits;
+        return EncodingHelper.FixMojibake(Excerpt(snippet, 400));
     }
 
     /// <summary>Code: the stretch to point at, and the line in it to open at.</summary>

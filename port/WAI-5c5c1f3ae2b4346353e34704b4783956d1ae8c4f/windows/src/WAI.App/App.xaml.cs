@@ -118,8 +118,8 @@ public partial class App : System.Windows.Application
             ErrorLog.Write("show-event init: " + ex.Message);
         }
 
+        WAI.Core.LocalLog.Sink = ErrorLog.Write;
         _settings = Settings.Load();
-        Settings.SyncStartupApproved();
         Loc.CurrentLanguage = _settings.Language;
         _engine = new Engine(_settings);
         _panel = new MainWindow(_engine, _settings);
